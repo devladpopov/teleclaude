@@ -1,4 +1,4 @@
-# TeleClaude v0.3.0 (draft)
+# TeleClaude v0.3.0
 
 ## RU
 
@@ -23,6 +23,12 @@ TeleClaude это рабочее пространство в Telegram для AI-
 3. `runner.enabled: true` обязателен для провайдеров кроме Claude. Без `config/providers.json` всё работает как в 0.2.0.
 4. Перезапустите runner и роутер.
 
+### Windows
+
+- Службы роутера и runner запускайте под своей учётной записью Windows с явным `PATH` в `AppEnvironmentExtra`, а не под LocalSystem: иначе runner не находит `bun`. Команды в README, раздел «Запуск как службы Windows».
+- Закройте `.env` от других пользователей командой `icacls` из того же раздела.
+- Известное: при нулевом балансе Anthropic бот показывает сырую ошибку CLI; `scripts/doctor.ps1` на свежей установке даёт ложные FAIL.
+
 ## EN
 
 TeleClaude is an open-source (MIT) Telegram workspace for AI agents: every topic is a project with its own memory, and everything runs on your machine.
@@ -45,5 +51,11 @@ In 0.3.0 the model becomes a replaceable part. Besides Claude Code, a topic can 
 2. Copy `config/providers.example.json` to `config/providers.json`, keep the providers you need, put keys into `~/.teleclaude/secrets/`.
 3. `runner.enabled: true` is required for providers other than Claude. Without `config/providers.json` everything works as in 0.2.0.
 4. Restart the runner and the router.
+
+### Windows
+
+- Run the router and runner services under your own Windows account with an explicit `PATH` in `AppEnvironmentExtra`, not LocalSystem; otherwise the runner cannot find `bun`. Commands are in the README, "Running as Windows services".
+- Restrict `.env` to your account with the `icacls` command from the same section.
+- Known: with a zero Anthropic balance the bot shows the raw CLI error; `scripts/doctor.ps1` reports false FAIL lines on a fresh install.
 
 Full list of changes: [CHANGELOG.md](CHANGELOG.md).

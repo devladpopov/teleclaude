@@ -452,15 +452,29 @@ VERIFY_BEFORE_ACT: git log -1
 
 ## Запуск как службы Windows
 
-Роутер и runner рассчитаны на работу в виде служб Windows под NSSM (Non-Sucking Service Manager). Вспомогательные скрипты ожидают имя службы `ClaudeRouter`:
+Роутер и runner рассчитаны на работу в виде служб Windows под NSSM (Non-Sucking Service Manager). Вспомогательные скрипты ожидают имя службы `ClaudeRouter`.
+
+Запускайте обе службы под той учётной записью Windows, где установлены Bun и Claude Code и выполнен вход, а не под LocalSystem по умолчанию. Под LocalSystem runner падает на первой задаче с `Executable not found in $PATH: "bun"`, а Claude ищет вход и MCP-конфиг в профиле SYSTEM. Служба не получает PATH вашего интерактивного сеанса, поэтому его нужно передать явно. `AppEnvironmentExtra` заменяет весь список, все переменные указывайте одним вызовом:
 
 ```powershell
+$u = "$env:USERDOMAIN\$env:USERNAME"
+$path = "$env:USERPROFILE\.bun\bin;$env:APPDATA\npm;C:\Program Files\nodejs;C:\Program Files\Git\cmd;C:\Windows\System32;C:\Windows"
+
 nssm install ClaudeRouter "C:\path\to\bun.exe" "run src/index.ts"
 nssm set ClaudeRouter AppDirectory "C:\path\to\teleclaude"
-nssm set ClaudeRouter AppEnvironmentExtra "DIRECTOR_ALLOWED_CHATS=-1001234567890"
+nssm set ClaudeRouter ObjectName $u "<пароль Windows>"
+nssm set ClaudeRouter AppEnvironmentExtra "PATH=$path" "DIRECTOR_ALLOWED_CHATS=-1001234567890"
 
 nssm install ClaudeRunner "C:\path\to\bun.exe" "--env-file=..\.env run src/index.ts"
 nssm set ClaudeRunner AppDirectory "C:\path\to\teleclaude\runner"
+nssm set ClaudeRunner ObjectName $u "<пароль Windows>"
+nssm set ClaudeRunner AppEnvironmentExtra "PATH=$path"
+```
+
+По умолчанию `.env` могут читать все локальные пользователи. Оставьте доступ только своей учётной записи и SYSTEM:
+
+```powershell
+icacls C:\path\to\teleclaude\.env /inheritance:r /grant:r "${u}:F" "SYSTEM:F"
 ```
 
 Полезные скрипты в `scripts/`: `doctor.ps1` (проверка здоровья с кодами выхода), `mcp-health-watchdog.ps1`, `playwright-mcp-daemon.ps1`, а также `setup-cloudflared.ps1` и `set-telegram-webhook.ps1` для режима webhook через туннель. Роутер пишет lock-файл `.router.pid` и завершается, если уже работает другой экземпляр. Это избавляет от конфликтов 409 в Telegram.

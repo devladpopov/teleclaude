@@ -5,7 +5,7 @@ All notable changes to TeleClaude are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] - unreleased (draft)
+## [0.3.0] - 2026-10-23
 
 ### Added
 
@@ -43,6 +43,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Provider keys are read from `keyFile` (relative to `TELECLAUDE_HOME`, default `~/.teleclaude`) at spawn time and go only into that job's environment; OpenCode gets them as an `{env:NAME}` reference.
 - Jobs on other providers do not receive the router's own secrets (bot token, webhook secret, Claude credentials, other providers' keys).
 - The runner worker deletes `env.json` right after reading it, and job metadata (`meta.json`) no longer stores the job environment.
+
+### Documentation
+
+- Windows services: run the router and the runner under the account where Bun and Claude Code are installed, not LocalSystem, and pass `PATH` through `AppEnvironmentExtra`. Under LocalSystem the runner failed on the first job with `Executable not found in $PATH: "bun"` (found by a clean install in Windows Sandbox).
+- `icacls` command that leaves `.env` readable only by your account and SYSTEM; by default every local user could read it.
+- Install steps checked on a clean Ubuntu machine and a clean Windows 11.
+
+### Known issues
+
+- When the Anthropic credit balance is zero, the bot replies with the raw CLI error instead of a short explanation.
+- `scripts/doctor.ps1` reports false FAIL lines on a fresh install before the first run.
+- nssm.cc is sometimes unavailable (HTTP 503); keep a copy of `nssm.exe`.
 
 ## [0.2.0] - 2026-09-23
 

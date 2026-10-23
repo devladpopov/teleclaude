@@ -452,15 +452,29 @@ Install the browser MCP dependencies once with `cd browser-mcp && npm install`. 
 
 ## Running as Windows services
 
-The router and the runner are designed to run as Windows services under NSSM (the Non-Sucking Service Manager). The helper scripts assume the service name `ClaudeRouter`:
+The router and the runner are designed to run as Windows services under NSSM (the Non-Sucking Service Manager). The helper scripts assume the service name `ClaudeRouter`.
+
+Run both services under the Windows account where you installed Bun and Claude Code and logged in, not under the default LocalSystem: under LocalSystem the runner fails on the first job with `Executable not found in $PATH: "bun"`, and Claude looks for its login and MCP config in the SYSTEM profile. A service does not get your interactive PATH, so pass it explicitly. `AppEnvironmentExtra` replaces the whole list, so put every variable into one call:
 
 ```powershell
+$u = "$env:USERDOMAIN\$env:USERNAME"
+$path = "$env:USERPROFILE\.bun\bin;$env:APPDATA\npm;C:\Program Files\nodejs;C:\Program Files\Git\cmd;C:\Windows\System32;C:\Windows"
+
 nssm install ClaudeRouter "C:\path\to\bun.exe" "run src/index.ts"
 nssm set ClaudeRouter AppDirectory "C:\path\to\teleclaude"
-nssm set ClaudeRouter AppEnvironmentExtra "DIRECTOR_ALLOWED_CHATS=-1001234567890"
+nssm set ClaudeRouter ObjectName $u "<windows password>"
+nssm set ClaudeRouter AppEnvironmentExtra "PATH=$path" "DIRECTOR_ALLOWED_CHATS=-1001234567890"
 
 nssm install ClaudeRunner "C:\path\to\bun.exe" "--env-file=..\.env run src/index.ts"
 nssm set ClaudeRunner AppDirectory "C:\path\to\teleclaude\runner"
+nssm set ClaudeRunner ObjectName $u "<windows password>"
+nssm set ClaudeRunner AppEnvironmentExtra "PATH=$path"
+```
+
+By default every local user can read `.env`. Leave access only to your account and SYSTEM:
+
+```powershell
+icacls C:\path\to\teleclaude\.env /inheritance:r /grant:r "${u}:F" "SYSTEM:F"
 ```
 
 Useful helpers in `scripts/`: `doctor.ps1` (health check with exit codes), `mcp-health-watchdog.ps1`, `playwright-mcp-daemon.ps1`, `setup-cloudflared.ps1` and `set-telegram-webhook.ps1` for webhook mode through a tunnel. The router writes a `.router.pid` single-instance lock and exits if another instance is alive, which avoids Telegram 409 conflicts.
