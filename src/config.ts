@@ -13,6 +13,9 @@ export interface Settings {
     ttlMinutes: number;
     maxConcurrent: number;
     claudePath: string;
+    // Binary of the opencode executor (providers with executor "opencode").
+    // Default: "opencode" from PATH.
+    opencodePath?: string;
     defaultFlags: string[];
     defaultModel: string; // "opus" | "sonnet" | "haiku" etc.
     // Idle watchdog: kill process if no stream-json events for N minutes.
@@ -74,7 +77,11 @@ export interface Settings {
 export interface TopicMapping {
   name: string;
   project: string;
-  sessionId?: string;
+  sessionId?: string; // claude session (executor "claude")
+  // Sessions of other executors, e.g. { opencode: "ses_..." }. Kept apart
+  // from sessionId so switching /provider back and forth keeps both.
+  sessions?: Record<string, string>;
+  provider?: string; // override per-topic: id from config/providers.json
   model?: string; // override per-topic: "opus", "sonnet", etc.
   effort?: string; // override per-topic: low|medium|high|max (claude --effort); нет поля = дефолт CLI (high)
   memory: string[];
@@ -93,6 +100,22 @@ export const MEMORY_BASE_DIR = process.env.TELECLAUDE_MEMORY_DIR ?? join(homedir
  * Override with TELECLAUDE_MCP_CONFIG.
  */
 export const SPAWN_MCP_CONFIG = process.env.TELECLAUDE_MCP_CONFIG ?? join(homedir(), ".claude", "spawn-mcp-config.json");
+
+let warnedMissingMcpConfig = false;
+
+/**
+ * ["--mcp-config", path] when the file exists, [] otherwise: `claude -p`
+ * exits with "Invalid MCP configuration: MCP config file not found" for a
+ * missing file, so without it every spawn would fail.
+ */
+export function mcpConfigFlags(path: string = SPAWN_MCP_CONFIG): string[] {
+  if (existsSync(path)) return ["--mcp-config", path];
+  if (!warnedMissingMcpConfig) {
+    warnedMissingMcpConfig = true;
+    console.warn(`[Config] ${path} not found: spawns run without MCP servers (reminders, trigger_topic, browser). See README, "MCP servers for spawned sessions".`);
+  }
+  return [];
+}
 
 /**
  * Режим группы:

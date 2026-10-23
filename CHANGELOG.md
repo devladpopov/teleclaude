@@ -5,6 +5,57 @@ All notable changes to TeleClaude are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-10-23
+
+### Added
+
+- **Providers.** A second executor next to Claude Code: [OpenCode](https://opencode.ai) with any OpenAI-compatible API (DeepSeek, Qwen, others). `config/providers.json` (example in `config/providers.example.json`) lists providers; `/provider [id]` switches a topic, with buttons, without a restart.
+- Runner executors (`runner/src/executors/`): `claude` keeps the exact previous command line; `opencode` runs `opencode run --format json` and converts its events into the Claude stream-json shape, so the router, Director and rate-limit detection see one format.
+- Sessions per executor: `config/topics.json` keeps the Claude session in `sessionId` and others in `sessions`; moving a topic to another provider and back continues both conversations.
+- Memory and rules reach OpenCode as an instructions file; MCP servers from `spawn-mcp-config.json` are converted into OpenCode's `mcp` config.
+- Reply prefix with the real provider and model, for example `[deepseek:deepseek-chat]`.
+- README sections "Your data" and "Providers".
+
+### Changed
+
+- Director pauses per quota pool: the Claude authentication mode, or `provider:<id>` for other providers. A limit on one provider no longer pauses topics on another.
+- `/account` is described as the Claude authentication mode in bot texts and docs. `config/accounts.example.json` shows one API key mode and one personal login.
+- Requirements recommend an Anthropic API key; your own Claude Code login is for personal use (see Terms of use).
+- `runner/src/claude-spawn.ts` is now `runner/src/spawn.ts`.
+
+### Fixed
+
+- Director now pauses a provider when its rate limit comes back as reply text (every OpenCode 429): the router reported such a trigger as a plain success.
+- `--mcp-config` is passed only when the file exists; on a fresh install without `spawn-mcp-config.json` every Claude spawn failed with "Invalid MCP configuration".
+- Runner: a job finishes when the worker has written its exit code, not when the CLI pid disappears; a clean run is no longer recorded as failed in that gap.
+- Runner: a CLI that cannot be started (missing `opencode`, wrong path) fails at once with the spawn error instead of hanging until the idle timeout.
+- Runner: the last lines of a job (result, `runner_exit`) are read before the completion event; Cyrillic characters split between two reads are no longer broken.
+- `/remind`, `/unremind` and `/reminders` re-read `config/reminders.json`, so reminders created by `reminder-mcp` in the meantime are not lost.
+- No "Dashboard uploaded" log line when dashboard sync is off.
+
+### Tests and CI
+
+- `bun test` covers runner executors (command lines, event parsing, 429, errors), the runner job lifecycle with a fake CLI, `config/providers.json` and `/provider`, sessions per (topic, executor), the Director pause per provider, `/loop` and reminders. Telegram and the CLIs are mocked.
+- GitHub Actions: install, typecheck and tests on Ubuntu and Windows.
+
+### Security
+
+- Provider keys are read from `keyFile` (relative to `TELECLAUDE_HOME`, default `~/.teleclaude`) at spawn time and go only into that job's environment; OpenCode gets them as an `{env:NAME}` reference.
+- Jobs on other providers do not receive the router's own secrets (bot token, webhook secret, Claude credentials, other providers' keys).
+- The runner worker deletes `env.json` right after reading it, and job metadata (`meta.json`) no longer stores the job environment.
+
+### Documentation
+
+- Windows services: run the router and the runner under the account where Bun and Claude Code are installed, not LocalSystem, and pass `PATH` through `AppEnvironmentExtra`. Under LocalSystem the runner failed on the first job with `Executable not found in $PATH: "bun"` (found by a clean install in Windows Sandbox).
+- `icacls` command that leaves `.env` readable only by your account and SYSTEM; by default every local user could read it.
+- Install steps checked on a clean Ubuntu machine and a clean Windows 11.
+
+### Known issues
+
+- When the Anthropic credit balance is zero, the bot replies with the raw CLI error instead of a short explanation.
+- `scripts/doctor.ps1` reports false FAIL lines on a fresh install before the first run.
+- nssm.cc is sometimes unavailable (HTTP 503); keep a copy of `nssm.exe`.
+
 ## [0.2.0] - 2026-09-23
 
 ### Added

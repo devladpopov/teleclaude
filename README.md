@@ -1,7 +1,7 @@
 <h1 align="center">TeleClaude</h1>
 
 <p align="center">
-  <strong>A Telegram forum where every topic is its own Claude Code agent.</strong><br>
+  <strong>A Telegram forum where every topic is its own AI agent: Claude Code or any OpenAI-compatible model through OpenCode.</strong><br>
   Isolated sessions, persistent memory, a crash-proof runner and an autonomous Director. Everything runs on your own machine.
 </p>
 
@@ -13,12 +13,13 @@
 
 ---
 
-TeleClaude turns a Telegram supergroup with topics (forum mode) into a multi-project workspace for [Claude Code](https://docs.anthropic.com/en/docs/claude-code). Each topic maps to its own project directory and its own Claude Code session. You write or dictate into a topic, and a `claude -p` process starts in that project with its memory and rules loaded. It works with files, the shell, the browser and MCP servers, then replies in the same topic.
+TeleClaude turns a Telegram supergroup with topics (forum mode) into a multi-project workspace for AI agents: [Claude Code](https://docs.anthropic.com/en/docs/claude-code) by default, or any OpenAI-compatible model through [OpenCode](https://opencode.ai) (see [Providers](#providers)). Each topic maps to its own project directory and its own agent session. You write or dictate into a topic, and a `claude -p` process starts in that project with its memory and rules loaded. It works with files, the shell, the browser and MCP servers, then replies in the same topic.
 
-The value stays on your machine: project memory, checkpoints, rules, session history and browser profiles. The model and the subscription are replaceable resources. You can switch the account slot with one command, and work continues from the same `CHECKPOINT.md`.
+You own the data. Project memory, checkpoints, rules, session history and browser profiles are plain files on your disk. The model is a replaceable part: changing the provider or the authentication mode is one setting, and work continues from the same `CHECKPOINT.md`. See [Terms of use](#terms-of-use) for how to authenticate.
 
 ## Contents
 
+- [Your data](#your-data)
 - [How it works](#how-it-works)
 - [Features](#features)
 - [Architecture](#architecture)
@@ -26,13 +27,32 @@ The value stays on your machine: project memory, checkpoints, rules, session his
 - [Quick start](#quick-start)
 - [Configuration](#configuration)
 - [Bot commands](#bot-commands)
+- [Providers](#providers)
 - [Director](#director)
 - [Cross-topic work, reminders and loops](#cross-topic-work-reminders-and-loops)
 - [Browser pool](#browser-pool)
 - [Media: voice, video, photos, documents](#media-voice-video-photos-documents)
 - [Running as Windows services](#running-as-windows-services)
+- [Development](#development)
 - [Security](#security)
+- [Terms of use](#terms-of-use)
+- [Roadmap](#roadmap)
 - [License](#license)
+
+## Your data
+
+Everything TeleClaude knows lives in plain files on your disk:
+
+| What | Where |
+|------|-------|
+| Project memory and rules | In each project folder: `VISION.md`, `SOUL.md`, `topic-memory.md`, `CHECKPOINT.md`, `CLAUDE.md` / `AGENTS.md` |
+| Shared memory | `main-memory.md` and `TELECLAUDE_MEMORY_DIR` (default `~/.teleclaude/memory`) |
+| Topic map and session ids | `config/topics.json` |
+| Settings, providers, auth modes | `config/*.json`; keys in files you point to (`~/.teleclaude/secrets` by convention) |
+| Session history | Claude Code: `~/.claude/projects`; OpenCode: `~/.local/share/opencode` |
+| Job logs | `runner/data/jobs` |
+
+To back up or move to another machine, copy the projects root, `config/`, `~/.teleclaude` and the two session folders, then install TeleClaude and fix project paths in `config/topics.json` if they changed. There is no single backup command yet.
 
 ## How it works
 
@@ -62,7 +82,8 @@ One topic is one isolated session:
 | Runner sidecar | A separate process owns the `claude` spawns, so restarting the router does not kill running jobs |
 | Director | Periodic scan of every topic's `CHECKPOINT.md`, registry and dashboard JSON, auto-trigger of stale topics with cooldowns, plan-execute-verify mode, dependencies, morning summary |
 | Cross-topic delegation | `trigger_topic` MCP tool: an agent in one topic can hand work to another topic |
-| Accounts | `/account` slots: `default`, OAuth `token`, `configDir`, `apikey`. Switch without a restart |
+| Providers | Claude Code, or any OpenAI-compatible model (DeepSeek, Qwen and others) through OpenCode; `/provider` per topic, no restart, sessions kept per executor |
+| Authentication | `/account` modes for Claude: `apikey` (recommended), or your own Claude Code login (`default`, `token`, `configDir`) |
 | Models | `/model` and `/effort` per topic; every reply carries a model tag such as `[opus-5.5]` |
 | Scheduling | `/loop` recurring tasks, `/remind` reminders, `reminder-mcp` so the agent can schedule its own follow-ups |
 | Browser pool | Per-topic browser context via a broker, plus dedicated Chrome profiles for selected topics |
@@ -110,13 +131,13 @@ If `runner.enabled` is `false`, the router spawns `claude` directly. This is sim
 
 ## Requirements
 
-- Windows 10/11. The code and scripts are Windows-first: PowerShell helpers, `taskkill`, `curl.exe`, NSSM services, Scheduled Tasks. Other platforms are not tested.
+- Windows 10/11 is the main platform: PowerShell helpers, `taskkill`, `curl.exe`, NSSM services, Scheduled Tasks. On Linux and macOS the router, the runner and the test suite work (CI runs on Ubuntu and Windows), with one limit: in runner mode `/cancel`, `/kill`, `/killall` and the idle timeout stop jobs through `taskkill`, so there the job is marked as stopped while the CLI process keeps running. The PowerShell scripts in `scripts/` need Windows.
 - [Bun](https://github.com/oven-sh/bun), a recent 1.x release.
-- [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code), a recent version with `--effort` support, logged in (OAuth) or configured with an API key.
+- [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code), a recent version with `--effort` support, configured with an Anthropic API key (recommended) or signed in with your own Claude account for personal use. See [Terms of use](#terms-of-use).
 - A Telegram bot token from [@BotFather](https://t.me/BotFather) and a supergroup with topics enabled. Add the bot as an administrator.
 - Optional: Node.js (for the browser pool), Chrome, Docker with [whisper-asr-webservice](https://github.com/ahmetoner/whisper-asr-webservice) on `localhost:9000`, ffmpeg in `PATH`.
 
-TeleClaude does not need an Anthropic API key by default. It starts Claude Code with your existing login, the same way you use it in a terminal.
+Recommended: an Anthropic API key (mode `apikey`). Your own Claude Code login also works for personal use, see [Terms of use](#terms-of-use). Other providers need their own API key, see [Providers](#providers).
 
 ## Quick start
 
@@ -129,25 +150,32 @@ bun install
 cd runner && bun install && cd ..
 ```
 
+Install the Claude Code CLI and check that `claude -p "hi"` answers in a terminal: either sign in with `claude` once, or have an Anthropic API key ready for `config/accounts.json`. For providers other than Claude also install OpenCode (`npm i -g opencode-ai`), see [Providers](#providers).
+
 **2. Configure**
 
 ```bash
 cp .env.example .env                                   # TELEGRAM_BOT_TOKEN
 cp config/settings.example.json config/settings.json   # allowedUsers, projectsRoot
 cp config/topics.example.json   config/topics.json     # filled in by the bot
-cp config/accounts.example.json config/accounts.json   # optional, account slots
+cp config/accounts.example.json config/accounts.json   # optional, authentication modes
+cp config/providers.example.json config/providers.json # optional, providers other than Claude
 cp templates/SOUL.example.md        templates/SOUL.md
 cp templates/main-memory.example.md templates/main-memory.md
 ```
 
-Put your Telegram user id into `telegram.allowedUsers` and an absolute folder into `projectsRoot`. Edit `SOUL.md` (personality and rules) and `main-memory.md` (facts shared by all topics). `templates/TG-RULES.md` is a short generic template of Telegram formatting rules (style, absolute file paths, tables, text for copying). The bot shows it on `/rules`, and a condensed version is built into every system prompt; adjust it to taste.
+Put your Telegram user id into `telegram.allowedUsers` and an absolute folder into `projectsRoot`. The example `accounts.json` makes `api` (an API key) the active mode: put the path to your key file into `keyFile`, or set `"active": "personal"` if you use your own Claude Code login. Without `accounts.json` the CLI's own login is used.
+
+Create the MCP config for spawned sessions, `~/.claude/spawn-mcp-config.json` (see [MCP servers for spawned sessions](#mcp-servers-for-spawned-sessions)). Without it the agent still answers, but has no reminders, no `trigger_topic` and no browser tools; the router logs a warning once. Edit `SOUL.md` (personality and rules) and `main-memory.md` (facts shared by all topics). `templates/TG-RULES.md` is a short generic template of Telegram formatting rules (style, absolute file paths, tables, text for copying). The bot shows it on `/rules`, and a condensed version is built into every system prompt; adjust it to taste.
 
 **3. Start the runner and the router** (two terminals)
 
 ```bash
-cd runner && bun run src/index.ts     # sidecar, needs "runner": { "enabled": true }
-bun run start                         # router
+cd runner && bun --env-file=../.env run src/index.ts   # sidecar, needs "runner": { "enabled": true }
+bun run start                                          # router, from the repo root
 ```
+
+Bun loads `.env` only from the current folder. The router starts in the repo root and reads it directly; the runner starts in `runner/` and needs `--env-file=../.env` to see `CLAUDE_RUNNER_*`. The router finds the runner port through `runner/data/.runner.port`, so a changed port needs no extra setting.
 
 **4. Talk to it.** Add the bot to the supergroup and write in any topic. The router creates a project directory for the topic and replies there. New groups are registered in `mention-only` mode; switch a group to `active` with `/mode active`.
 
@@ -161,6 +189,7 @@ All runtime files in `config/*.json` (settings, topics, accounts, `kb.local.json
 |-----|-------------|---------|
 | `telegram.allowedUsers` | Telegram user ids the bot obeys. Everyone else is ignored | `[]` |
 | `processes.claudePath` | Path to the Claude Code CLI | `claude` |
+| `processes.opencodePath` | Path to the OpenCode CLI for providers with `"executor": "opencode"` | `opencode` |
 | `processes.defaultFlags` | Extra flags for every spawn | `["--dangerously-skip-permissions"]` |
 | `processes.defaultModel` | Model alias when a topic has no override | none |
 | `processes.maxConcurrent` | Parallel Claude processes | `5` |
@@ -206,16 +235,14 @@ Filled in by the bot. Keys are `chatId:threadId` (`chatId:general` for the Gener
 
 ### config/accounts.json
 
-Account slots for `/account`. The active slot is applied to every new spawn. Running processes finish on the old slot.
+Authentication modes for `/account`. The active mode is applied to every new spawn; running processes finish with the previous one. Use only your own credentials, see [Terms of use](#terms-of-use).
 
 ```json
 {
-  "active": "main",
+  "active": "api",
   "accounts": {
-    "main":   { "type": "default",   "description": "CLI login in ~/.claude" },
-    "team":   { "type": "token",     "tokenFile": "C:/path/to/secrets/team.oauth-token" },
-    "second": { "type": "configDir", "configDir": "C:/path/to/claude-config-second" },
-    "api":    { "type": "apikey",    "keyFile":  "C:/path/to/secrets/anthropic.key" }
+    "api":      { "type": "apikey",  "keyFile": "C:/path/to/secrets/anthropic.key" },
+    "personal": { "type": "default", "description": "my own Claude Code login on this machine" }
   }
 }
 ```
@@ -223,11 +250,11 @@ Account slots for `/account`. The active slot is applied to every new spawn. Run
 | Type | What the router sets for the spawn |
 |------|------------------------------------|
 | `default` | Nothing. The CLI uses its own login |
-| `token` | `CLAUDE_CODE_OAUTH_TOKEN` from `tokenFile` (a long-lived token from `claude setup-token`) |
+| `token` | `CLAUDE_CODE_OAUTH_TOKEN` from `tokenFile`: your own long-lived token from `claude setup-token`, for your personal use only |
 | `configDir` | `CLAUDE_CONFIG_DIR`, a separate CLI config directory with its own credentials |
 | `apikey` | `ANTHROPIC_API_KEY` from `keyFile`. For all other types this variable is removed from the child environment |
 
-Switching is manual: when a slot hits its limit, run `/account <slot>` and continue. The session id lives on disk, not in the account, so the topic keeps its history. The router detects rate-limit replies, and Director pauses auto-triggers for that account until the quota window ends. Automatic slot switching is not implemented.
+The mode exists so you can move between providers and authentication methods, for example from a personal login to an API key, without losing anything: the session id, memory and checkpoints live on disk, so the topic keeps its history. When the provider returns a rate limit, the router detects it and Director pauses auto-triggers until the window resets. Limits are waited out, never worked around.
 
 ### config/director-topics.json (optional)
 
@@ -267,12 +294,14 @@ The realtime extractor is optional and off by default. It is created only when `
 | `DASHBOARD_SYNC_DISABLED` | no | Set to `1` to turn the upload off |
 | `GIT_BASH_PATH` | no | `bash.exe` used to run the `cat \| ssh` upload pipeline. Defaults to the standard Git for Windows path |
 | `TELECLAUDE_MEMORY_DIR` | no | Shared long-term memory directory. Default `~/.teleclaude/memory` |
-| `TELECLAUDE_MCP_CONFIG` | no | Static MCP config passed to every spawn. Default `~/.claude/spawn-mcp-config.json` |
+| `TELECLAUDE_MCP_CONFIG` | no | Static MCP config passed to every spawn. Default `~/.claude/spawn-mcp-config.json`. Not passed while the file does not exist |
+| `TELECLAUDE_HOME` | no | Base folder for relative `keyFile` paths in `config/providers.json`. Default `~/.teleclaude` |
+| `TELECLAUDE_PROVIDERS` | no | Path to the providers file. Default `config/providers.json` |
 | `ROUTER_WEBHOOK_URL` / `ROUTER_WEBHOOK_SECRET` | no | Webhook mode instead of long-polling. The secret is checked on every request |
 | `ROUTER_HEALTH_PORT` | no | Router HTTP port (`/health`, `/webhook`, `/internal/trigger`). Default `7885` |
 | `ROUTER_BIND_HOST` | no | Interface the router HTTP server binds to. Default `127.0.0.1` |
 | `ROUTER_INTERNAL_SECRET` | no | Shared secret for `/internal/trigger`. When set, requests must carry it in the `x-router-internal-secret` header. `mcp-router` sends it automatically when the same variable is in its environment (spawns inherit the router environment) |
-| `CLAUDE_RUNNER_PORT` / `CLAUDE_RUNNER_MAX_CONCURRENT` | no | Runner port and concurrency. Defaults `7878` and `15` |
+| `CLAUDE_RUNNER_PORT` / `CLAUDE_RUNNER_MAX_CONCURRENT` | no | Runner port and concurrency. Defaults `7878` and `15`. Read by the runner process: start it with `--env-file=../.env` to take them from `.env` |
 | `CLAUDE_RUNNER_HOST` | no | Interface the runner binds to. Default `127.0.0.1` |
 | `BROWSER_POOL_PROFILE_ROOT` | no | Browser pool profile directory. Default `~/.teleclaude/browser-pool` |
 | `BROWSER_POOL_DEDICATED` | no | Map of topics to dedicated Chrome profiles. Default `config/browser-dedicated.json` |
@@ -280,7 +309,7 @@ The realtime extractor is optional and off by default. It is created only when `
 
 ### MCP servers for spawned sessions
 
-In print mode, `claude -p` does not load your global MCP servers. The router passes one file with `--mcp-config` (`TELECLAUDE_MCP_CONFIG`). Register the bundled servers there:
+In print mode, `claude -p` does not load your global MCP servers. The router passes one file with `--mcp-config` (`TELECLAUDE_MCP_CONFIG`, default `~/.claude/spawn-mcp-config.json`) when that file exists. Register the bundled servers there, with absolute paths to your clone:
 
 ```json
 {
@@ -302,7 +331,8 @@ The router injects `TOPIC_CHAT_ID`, `TOPIC_THREAD_ID` and `REMINDERS_JSON_PATH` 
 | `/status`, `/topics`, `/alive` | Active processes, settings, what the current process is doing |
 | `/model [alias]` | Model for this topic (buttons without an argument, `default` removes the override) |
 | `/effort [low\|medium\|high\|max]` | Thinking effort for this topic (`claude --effort`) |
-| `/account [slot]` | Active account slot |
+| `/provider [id]` | Provider of this topic: Claude or an OpenAI-compatible model through OpenCode (buttons without an argument) |
+| `/account [mode]` | Active Claude authentication mode |
 | `/cancel`, `/kill`, `/killall` | Stop this topic's process, or all of them |
 | `/reset` | Start a new session in this topic. Memory files stay |
 | `/compact`, `/memory` | Force context compaction, show memory stats |
@@ -314,7 +344,42 @@ The router injects `TOPIC_CHAT_ID`, `TOPIC_THREAD_ID` and `REMINDERS_JSON_PATH` 
 | `/name <name>`, `/mode active\|mention-only`, `/ttl [N]` | Rename a topic, set group mode, set TTL |
 | `/rules`, `/project`, `/whoami`, `/uptime`, `/version`, `/runner`, `/logs [N]` | Info and diagnostics |
 
-**Model tag.** The system prompt tells the agent its exact model slug and asks it to start every reply with a tag such as `[opus-5.5]`. Long resumed sessions sometimes lose that rule, so the router adds the tag itself when a reply does not start with `[` (`ensureModelPrefix`). Aliases map to exact slugs in `MODEL_SLUGS` in `src/config.ts`; update that map when a new model is released.
+**Model tag.** The system prompt tells the agent its exact model slug and asks it to start every reply with a tag such as `[opus-5.5]`. Long resumed sessions sometimes lose that rule, so the router adds the tag itself when a reply does not start with `[` (`ensureModelPrefix`). Aliases map to exact slugs in `MODEL_SLUGS` in `src/config.ts`; update that map when a new model is released. On other providers the tag is `[<provider>:<model>]`.
+
+## Providers
+
+A topic runs on one provider at a time. `/provider` shows the current one with buttons, `/provider <id>` switches the topic, `/provider default` returns it to the default. The change applies from the next message; a running job finishes as it started.
+
+| Provider | Executor | How it connects | Status |
+|----------|----------|-----------------|--------|
+| Claude | Claude Code CLI | Anthropic API key (recommended) or your own login, see [Terms of use](#terms-of-use) | Agent: files, shell, browser, MCP |
+| DeepSeek | [OpenCode](https://opencode.ai) | OpenAI-compatible API, `https://api.deepseek.com/v1` | Agent through OpenCode tools |
+| Qwen | OpenCode | Alibaba Cloud Model Studio or Cloud.ru Foundation Models, OpenAI-compatible | Agent through OpenCode tools |
+| YandexGPT | OpenCode | Yandex AI Studio, OpenAI-compatible endpoint; the cloud needs an active billing account | Not verified yet |
+| GigaChat | OpenCode | Only through an OpenAI-compatible proxy (for example gpt2giga): the GigaChat API itself is not OpenAI-compatible | Not verified yet |
+
+Any other OpenAI-compatible endpoint works the same way. Providers are listed in `config/providers.json` (copy `config/providers.example.json`), the file is re-read on change:
+
+```json
+{
+  "default": "claude",
+  "providers": [
+    { "id": "claude", "executor": "claude" },
+    {
+      "id": "deepseek", "executor": "opencode", "name": "DeepSeek",
+      "baseURL": "https://api.deepseek.com/v1", "model": "deepseek-chat",
+      "apiKeyEnv": "DEEPSEEK_API_KEY", "keyFile": "secrets/deepseek.env"
+    }
+  ]
+}
+```
+
+- **Keys.** `keyFile` is a `.env` file with the variable named in `apiKeyEnv`; relative paths are resolved against `TELECLAUDE_HOME` (default `~/.teleclaude`), so keys stay outside the repo. The key is read at spawn time and goes only into that job's environment. The router's own secrets (bot token, webhook secret, Claude credentials, other providers' keys) are removed from the environment of non-Claude jobs, and the runner keeps no environment on disk after the start.
+- **Same memory, same rules.** `VISION.md`, `SOUL.md`, `topic-memory.md` and the checkpoint rules reach OpenCode as an instructions file, next to the project's own `AGENTS.md`. Every reply carries the real provider and model, for example `[deepseek:deepseek-chat]`.
+- **Sessions per executor.** `config/topics.json` keeps the Claude session in `sessionId` and other executors in `sessions`, so you can move a topic to DeepSeek and back and both conversations continue. `/reset` starts fresh for all of them.
+- **Limits.** A 429 or quota error from any provider is handled like a Claude limit. Director pauses only that provider's topics until the window resets; topics on other providers keep working. TeleClaude never changes the provider by itself; that is always your `/provider` command.
+- **Requirements.** `opencode` in `PATH` (`npm i -g opencode-ai`) or `processes.opencodePath` in `config/settings.json`, and `runner.enabled: true`: other executors run only through the runner.
+- **MCP.** The servers from `spawn-mcp-config.json` (reminders, `trigger_topic`, browser) are converted into OpenCode's `mcp` config for every job, so cross-topic work and reminders behave the same. OpenCode names the tools `<server>_<tool>` (for example `router-mcp_trigger_topic`).
 
 ## Director
 
@@ -331,7 +396,7 @@ Guards against runaway loops:
 - a consecutive-trigger cap that resets when a human writes in the topic;
 - a hard blacklist, so the Director topic never triggers itself;
 - a night window (22:00 to 08:00 UK time) for `communication` topics, overridable with `BLOCKED_AT_NIGHT`;
-- per-account quota: after a rate limit, triggers on that account wait until the window resets;
+- rate-limit pause: after a rate-limit reply, auto-triggers wait until the window resets;
 - fast retry (5 minutes) when the runner reports that the last job failed, timed out or went silent.
 
 Checkpoint fields Director understands:
@@ -363,13 +428,14 @@ VERIFY_BEFORE_ACT: git log -1
 - **`trigger_topic(topicKey, text)`** (`mcp-router`) lets an agent start a spawn in another topic. A plain bot message to another topic would be ignored by the `allowedUsers` gate, so the tool calls the router's loopback `/internal/trigger` endpoint. It uses the same path as Director. `current_topic()` returns the caller's own `topicKey`.
 - **`/loop 6h <text>`** stores a recurring task in `config/recurring.json`. Intervals go from `1m` to `30d`. Each run spawns Claude in that topic with the text.
 - **Reminders.** `/remind` and the `reminder-mcp` tools (`schedule_reminder`, `list_reminders`, `cancel_reminder`) write to `config/reminders.json`. The router fires them. A reminder can post a plain message or run Claude in the topic. Reminders created while the router is down fire when it comes back.
+- **Reminders in plain text.** A message that starts with "напомни ..." or "remind me ..." becomes `/remind`. A message that starts with a time phrase ("через 2 часа ...", "в 9 ...", "завтра ...", "in 2h ...") becomes a scheduled Claude run (`/remind --do`): it is not answered now, it runs at that time. Start the message with something else if you want an immediate answer.
 
 ## Browser pool
 
 Without the pool, every topic shares one Chrome and they fight over the active tab. With `browserPool.enabled`, the runner asks the broker (`scripts/browser-pool-broker.ts`, `127.0.0.1:8930`) for a browser for each job and writes a per-topic MCP config, replacing only the `playwright` URL.
 
 - Default: each topic gets its own browser MCP process (`browser-mcp/server.mjs`) with its own isolated context on a shared, logged-in Chrome (CDP), with cookies copied from that profile. Tabs are separated, and logins still work.
-- Dedicated profiles: selected topics can get their own Chrome with a separate `user-data-dir` and CDP port, and no shared cookies. This is useful when accounts must never be linked.
+- Dedicated profiles: selected topics can get their own Chrome with a separate `user-data-dir` and CDP port, and no shared cookies. This keeps the logins of different projects in separate browser profiles.
 - Limits: 16 concurrent topic browsers, 60-minute idle reaper, cleanup of orphaned processes after an unclean exit.
 - Any broker error falls back to the static MCP config, so the pool cannot break normal chat.
 
@@ -386,18 +452,42 @@ Install the browser MCP dependencies once with `cd browser-mcp && npm install`. 
 
 ## Running as Windows services
 
-The router and the runner are designed to run as Windows services under NSSM (the Non-Sucking Service Manager). The helper scripts assume the service name `ClaudeRouter`:
+The router and the runner are designed to run as Windows services under NSSM (the Non-Sucking Service Manager). The helper scripts assume the service name `ClaudeRouter`.
+
+Run both services under the Windows account where you installed Bun and Claude Code and logged in, not under the default LocalSystem: under LocalSystem the runner fails on the first job with `Executable not found in $PATH: "bun"`, and Claude looks for its login and MCP config in the SYSTEM profile. A service does not get your interactive PATH, so pass it explicitly. `AppEnvironmentExtra` replaces the whole list, so put every variable into one call:
 
 ```powershell
+$u = "$env:USERDOMAIN\$env:USERNAME"
+$path = "$env:USERPROFILE\.bun\bin;$env:APPDATA\npm;C:\Program Files\nodejs;C:\Program Files\Git\cmd;C:\Windows\System32;C:\Windows"
+
 nssm install ClaudeRouter "C:\path\to\bun.exe" "run src/index.ts"
 nssm set ClaudeRouter AppDirectory "C:\path\to\teleclaude"
-nssm set ClaudeRouter AppEnvironmentExtra "DIRECTOR_ALLOWED_CHATS=-1001234567890"
+nssm set ClaudeRouter ObjectName $u "<windows password>"
+nssm set ClaudeRouter AppEnvironmentExtra "PATH=$path" "DIRECTOR_ALLOWED_CHATS=-1001234567890"
 
-nssm install ClaudeRunner "C:\path\to\bun.exe" "run src/index.ts"
+nssm install ClaudeRunner "C:\path\to\bun.exe" "--env-file=..\.env run src/index.ts"
 nssm set ClaudeRunner AppDirectory "C:\path\to\teleclaude\runner"
+nssm set ClaudeRunner ObjectName $u "<windows password>"
+nssm set ClaudeRunner AppEnvironmentExtra "PATH=$path"
+```
+
+By default every local user can read `.env`. Leave access only to your account and SYSTEM:
+
+```powershell
+icacls C:\path\to\teleclaude\.env /inheritance:r /grant:r "${u}:F" "SYSTEM:F"
 ```
 
 Useful helpers in `scripts/`: `doctor.ps1` (health check with exit codes), `mcp-health-watchdog.ps1`, `playwright-mcp-daemon.ps1`, `setup-cloudflared.ps1` and `set-telegram-webhook.ps1` for webhook mode through a tunnel. The router writes a `.router.pid` single-instance lock and exits if another instance is alive, which avoids Telegram 409 conflicts.
+
+## Development
+
+```bash
+bun install && (cd runner && bun install)
+bun run typecheck   # src, runner/src and the tests
+bun test            # unit and integration tests, no Telegram and no real CLIs
+```
+
+The tests mock everything external: the Telegram Bot API is answered locally, the runner is a local HTTP server, and the claude and opencode CLIs are replaced by a small compiled program that replays recorded output (`runner/test/fixtures`). CI (`.github/workflows/ci.yml`) runs the same on Ubuntu and Windows.
 
 ## Security
 
@@ -406,10 +496,28 @@ TeleClaude gives an AI agent a shell on your machine. Read this section before y
 - **Whitelist.** Only messages from `telegram.allowedUsers` are processed. Messages from other users, and from bots (including TeleClaude itself), are ignored.
 - **`--dangerously-skip-permissions`.** The example settings pass this flag, because nobody is at the terminal to approve tool calls. The agent can then read, write and run anything your Windows user can. Use a dedicated user account or machine, keep backups, and put your rules (what needs explicit confirmation: payments, deletions, publishing) into `SOUL.md` and a global `~/.claude/CLAUDE.md`. Prompt rules reduce risk; they do not remove it. Remove the flag if you want the CLI's own permission checks, but most tool calls will then fail in unattended mode.
 - **Secrets never in the repo.** `.env`, `config/settings.json`, `config/topics.json`, `config/accounts.json`, `config/kb.local.json`, reminders, logs and start scripts with tokens are gitignored. Account tokens and API keys are read from files you point to, and are not stored in `accounts.json`.
-- **Environment hygiene.** `ANTHROPIC_API_KEY` is stripped from the child environment unless the active slot is of type `apikey`.
+- **Environment hygiene.** `ANTHROPIC_API_KEY` is stripped from the child environment unless the active mode is `apikey`.
 - **Local ports.** The router (`7885`) binds to `127.0.0.1` by default (`ROUTER_BIND_HOST`), the runner (`7878`) binds to `127.0.0.1` (`CLAUDE_RUNNER_HOST`), and the browser broker (`8930`) listens on `127.0.0.1` only. The runner accepts jobs without authentication, so keep it on loopback. `/internal/trigger` can start a spawn in any topic, so it accepts only loopback peers, rejects any request that carries `cf-connecting-ip` or `x-forwarded-for` (that is, anything that came through a tunnel or proxy), and, when `ROUTER_INTERNAL_SECRET` is set, requires the matching `x-router-internal-secret` header. As defense in depth, also block inbound connections to these ports in Windows Firewall. In webhook mode, publish only `/webhook` through your tunnel and set `ROUTER_WEBHOOK_SECRET`.
 - **Privacy of optional integrations.** Both are off by default. The knowledge base hook (`config/kb.local.json`) sends the text of every message to the endpoint you configure. The realtime extractor (`GEMINI_API_KEY`) sends message text to the Google Gemini API. Without them, message text leaves your machine only through Telegram itself and through Claude Code.
 - **Director scope.** Auto-triggers are limited to `DIRECTOR_ALLOWED_CHATS` and rate-limited as described above.
+
+## Terms of use
+
+TeleClaude is an independent open-source project. It is not affiliated with, endorsed by or sponsored by Anthropic or any other model provider. It runs the unmodified Claude Code or OpenCode CLI, and every request goes from your machine under your own credentials, so the provider's terms apply to you directly:
+
+- Anthropic: [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance), [Consumer Terms](https://www.anthropic.com/legal/consumer-terms) (Free, Pro, Max), [Commercial Terms](https://www.anthropic.com/legal/commercial-terms) (API, Team, Enterprise), [Usage Policy](https://www.anthropic.com/legal/aup).
+- Any other model provider you connect: its own terms of service.
+
+What this means in practice:
+
+- **Recommended: an API key** from the [Claude Console](https://platform.claude.com/) or a supported cloud provider (`apikey` mode). This is the authentication Anthropic intends for tools and automation built on top of Claude.
+- **Subscription sign-in** (`default`, `token`, `configDir` modes) is only for your own personal use of Claude Code on your own machine, at your own risk. Pro and Max usage limits assume ordinary individual use, and unattended automation such as Director auto-triggers can go beyond that.
+- **One person, own credentials.** Never share, pool, rotate, resell or lend accounts or tokens. If you set up TeleClaude for someone else, they sign in with their own account or their own API key; you never collect or store their credentials.
+- **Limits are respected, not bypassed.** When a provider returns a rate limit, TeleClaude pauses and waits for the window to reset. Changing the provider is always your own decision (`/provider`), never an automatic reaction to a limit.
+
+## Roadmap
+
+- Verified agent mode for YandexGPT and GigaChat.
 
 ## License
 

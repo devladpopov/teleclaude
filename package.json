@@ -1,12 +1,14 @@
 {
   "name": "claude-topic-router",
-  "version": "0.1.0",
-  "description": "Telegram topic router for Claude Code — each topic gets its own Claude Code process with isolated memory",
+  "version": "0.3.0",
+  "description": "Telegram workspace for AI agents: each topic is a project with its own memory. Claude Code or any OpenAI-compatible model via OpenCode",
   "type": "module",
   "main": "src/index.ts",
   "scripts": {
     "start": "bun run src/index.ts",
-    "dev": "bun --watch run src/index.ts"
+    "dev": "bun --watch run src/index.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit -p . && tsc -p runner && tsc -p tsconfig.test.json"
   },
   "dependencies": {
     "@grammyjs/auto-retry": "^2.0.2",
