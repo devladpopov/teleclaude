@@ -41,6 +41,8 @@ import {
 import { uploadToDashboardHost, downloadFromDashboardHost, type DashboardSyncConfig } from "./dashboard-sync";
 import { KnowledgeBaseHook } from "./kb-hook.js";
 import { RealtimeExtractor } from "./realtime-extractor.js";
+import { PluginManager } from "./plugins";
+import { TELECLAUDE_HOME } from "./providers";
 
 /**
  * Строит ссылку на сообщение в Telegram.
@@ -67,6 +69,10 @@ function buildMessageLink(
 }
 
 const ROUTER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const CORE_VERSION: string = (() => {
+  try { return String(JSON.parse(readFileSync(join(ROUTER_ROOT, "package.json"), "utf-8")).version ?? "0.0.0"); }
+  catch { return "0.0.0"; }
+})();
 const TG_RULES_PATH = join(ROUTER_ROOT, "templates", "TG-RULES.md");
 
 /**
@@ -386,6 +392,8 @@ export class Router {
   private quietUntil = new Map<string, number>();
   private kbHook: KnowledgeBaseHook | null = null;
   private extractor: RealtimeExtractor | null = null;
+  /** Plugin API v1. Empty unless config/plugins.json exists, see loadPlugins(). */
+  public plugins!: PluginManager;
 
   constructor(botToken: string, settings: Settings) {
     this.bot = new Bot(botToken);
@@ -402,6 +410,29 @@ export class Router {
     }));
     this.settings = settings;
     this.topics = loadTopics();
+    const sendToTopic = async (topicKey: string, text: string): Promise<void> => {
+      const [chatIdStr, threadIdStr] = topicKey.split(":");
+      const threadId = !threadIdStr || threadIdStr === "general" ? undefined : Number(threadIdStr);
+      await this.sendLongMessageRaw(Number(chatIdStr), threadId, text);
+    };
+    this.plugins = new PluginManager({
+      coreVersion: CORE_VERSION,
+      root: ROUTER_ROOT,
+      memoryDir: MEMORY_BASE_DIR,
+      pluginDataRoot: join(TELECLAUDE_HOME, "plugin-data"),
+      settings: () => this.settings,
+      topics: () => Object.entries(this.topics.topics).map(([key, m]) => ({ key, name: m.name, projectDir: m.project })),
+      sendToTopic,
+      triggerTopic: async (topicKey, text, opts) => {
+        // inbox: deliver as a plain message, do not wake Claude.
+        if (opts?.inbox) {
+          await sendToTopic(topicKey, text);
+          return;
+        }
+        const res = await this.triggerTopicAuto({ topicKey, text, modelOverride: opts?.model });
+        if (!res.ok) throw new Error(res.error || (res.rateLimited ? "rate limited" : "trigger failed"));
+      },
+    });
     this.accountManager = new AccountManager();
     if (settings.runner?.enabled) {
       const rc = new RunnerClient(settings, this.accountManager);
@@ -1045,6 +1076,10 @@ export class Router {
       );
       process.exit(1);
     }
+
+    // Plugins (config/plugins.json). No file = nothing happens. Loaded
+    // before setMyCommands so plugin commands can join the menu.
+    await this.loadPlugins();
 
     // Зарегистрировать меню команд в Telegram UI. Неблокирующе: если
     // setMyCommands упадёт, бот всё равно работает.
@@ -3565,6 +3600,12 @@ export class Router {
       return true;
     }
 
+    // /plugins — loaded plugins, versions and state (Plugin API v1)
+    if (/^\/plugins(?:@\w+)?$/.test(trimmed)) {
+      await ctx.reply(this.plugins.describe(), { message_thread_id: threadId });
+      return true;
+    }
+
     // /status — show active processes
     if (trimmed === "/status") {
       const active = this.processManager.getActiveCount();
@@ -4513,6 +4554,7 @@ export class Router {
       "  /project — путь к проекту топика",
       "  /runner — статус sidecar-демона",
       "  /logs [N] — последние N строк лога",
+      "  /plugins — плагины и их состояние",
       "",
       "Память",
       "  /memory — статистика памяти топика",
@@ -4594,6 +4636,15 @@ export class Router {
    * повторный вызов setMyCommands не вредит. Важно: не падаем, если API вернул
    * ошибку — это не критично для работы бота.
    */
+  /** Load config/plugins.json (Plugin API v1). Safe to call once; failures are logged, never thrown. */
+  public async loadPlugins(): Promise<void> {
+    try {
+      await this.plugins.load();
+    } catch (err) {
+      console.error(`[Plugins] loader crashed, continuing without plugins: ${(err as Error)?.stack ?? err}`);
+    }
+  }
+
   private async setupBotCommands(): Promise<void> {
     const commands = [
       { command: "help", description: "Справка (разделы кнопками)" },
@@ -4629,6 +4680,9 @@ export class Router {
       { command: "runner", description: "Статус sidecar-демона" },
       { command: "logs", description: "Последние строки лога" },
     ];
+    if (this.plugins.configured) {
+      commands.push({ command: "plugins", description: "Плагины и их состояние" });
+    }
     try {
       await this.bot.api.setMyCommands(commands);
       // Явный scope для личных чатов — на случай если default scope

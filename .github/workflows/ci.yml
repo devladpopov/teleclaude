@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, executor-opencode]
+    branches: [main, executor-opencode, plugin-api]
   pull_request:
   workflow_dispatch:
 
