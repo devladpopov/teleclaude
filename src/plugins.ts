@@ -234,10 +234,22 @@ export function applySpawnPatch(req: SpawnRequest, patch: SpawnPatch): SpawnRequ
   return out;
 }
 
+export const COMMAND_NAME_RE = /^[a-z0-9_]{1,32}$/;
+
+/** Shortest interval accepted by ctx.schedule(). */
+export const MIN_SCHEDULE_MS = 10_000;
+
+export interface ResolvedCommand {
+  plugin: LoadedPlugin;
+  def: CommandDef;
+}
+
 export class PluginManager {
   readonly configPath: string;
   private plugins: LoadedPlugin[] = [];
   private loadedOnce = false;
+  private commandMap = new Map<string, ResolvedCommand>();
+  private timers: ReturnType<typeof setInterval>[] = [];
 
   constructor(private host: PluginHost, configPath?: string) {
     this.configPath = configPath ?? join(host.root, "config", "plugins.json");
@@ -491,6 +503,158 @@ export class PluginManager {
     for (const [rec, fn] of this.handlers("shutdown")) {
       await this.call(rec, "shutdown", () => fn());
     }
+  }
+
+  // --- Registrations: commands, routes, prompt fragments, schedules -------
+
+  /**
+   * Build the command table. Built-in commands always win: a plugin command
+   * with a built-in name is skipped with a warning; between plugins the first
+   * in plugins.json wins.
+   */
+  resolveCommands(builtin: ReadonlySet<string>): void {
+    this.commandMap.clear();
+    for (const rec of this.active()) {
+      for (const def of rec.reg.commands) {
+        const name = String(def?.name ?? "").replace(/^\//, "").toLowerCase();
+        if (!COMMAND_NAME_RE.test(name) || typeof def.handler !== "function") {
+          this.log("warn", `${rec.name}: command ${JSON.stringify(def?.name)} skipped (name must match [a-z0-9_]{1,32}, handler required)`);
+          continue;
+        }
+        if (builtin.has(name)) {
+          this.log("warn", `${rec.name}: command /${name} is built in, the built-in one is kept`);
+          continue;
+        }
+        const taken = this.commandMap.get(name);
+        if (taken) {
+          this.log("warn", `${rec.name}: command /${name} is already registered by ${taken.plugin.name}, skipped`);
+          continue;
+        }
+        this.commandMap.set(name, { plugin: rec, def: { ...def, name } });
+      }
+    }
+  }
+
+  /** Commands of plugins that are still loaded, in registration order. */
+  commands(): ResolvedCommand[] {
+    return [...this.commandMap.values()].filter((c) => c.plugin.state === "loaded");
+  }
+
+  findCommand(name: string): ResolvedCommand | undefined {
+    const c = this.commandMap.get(name.toLowerCase());
+    return c && c.plugin.state === "loaded" ? c : undefined;
+  }
+
+  /** Run a plugin command. Errors are reported to the chat, never thrown. */
+  async runCommand(c: ResolvedCommand, cctx: CommandCtx): Promise<void> {
+    try {
+      await c.def.handler(cctx);
+    } catch (err) {
+      const msg = (err as Error)?.message ?? String(err);
+      this.log("error", `${c.plugin.name}: /${c.def.name} failed: ${msg}`);
+      try { await cctx.reply(`Ошибка в плагине ${c.plugin.name}: ${msg}`); } catch { /* chat unavailable */ }
+    }
+  }
+
+  /** Full path of a plugin route: always under /plugins/<name>/. */
+  static routePath(pluginName: string, path: string): string {
+    const rel = String(path || "/").replace(/^\/+/, "");
+    return `/plugins/${pluginName}/${rel}`;
+  }
+
+  /**
+   * HTTP routes of plugins. Only loopback peers, never through a tunnel
+   * (cf-connecting-ip or x-forwarded-for present = 403). Returns null when
+   * the path is not under /plugins/.
+   */
+  async handleHttp(req: Request, peer: string): Promise<Response | null> {
+    const url = new URL(req.url);
+    if (!url.pathname.startsWith("/plugins/")) return null;
+    const isLoopback = peer === "127.0.0.1" || peer === "::1" || peer === "::ffff:127.0.0.1";
+    const viaTunnel = req.headers.has("cf-connecting-ip") || req.headers.has("x-forwarded-for");
+    if (!isLoopback || viaTunnel) {
+      this.log("warn", `${url.pathname} rejected (peer=${peer || "?"}, tunnel=${viaTunnel})`);
+      return new Response("forbidden", { status: 403 });
+    }
+    for (const rec of this.active()) {
+      for (const r of rec.reg.routes) {
+        if (r.method !== req.method) continue;
+        if (PluginManager.routePath(rec.name, r.path) !== url.pathname) continue;
+        try {
+          return await r.handler(req);
+        } catch (err) {
+          this.log("error", `${rec.name}: ${req.method} ${url.pathname} failed: ${(err as Error)?.message ?? err}`);
+          return new Response("plugin error", { status: 500 });
+        }
+      }
+    }
+    return new Response("not found", { status: 404 });
+  }
+
+  /**
+   * Prompt fragments for a topic. Each is cut to its maxChars, all together
+   * to budget (what is left of the core memory block). Plugins are cut, the
+   * core memory is not.
+   */
+  promptFragments(topicKey: string, budget: number): string[] {
+    const out: string[] = [];
+    let left = Math.max(0, Math.floor(budget));
+    for (const rec of this.active()) {
+      for (const f of rec.reg.fragments) {
+        if (left <= 0) return out;
+        let text: string | undefined;
+        try {
+          text = f.fn(topicKey);
+        } catch (err) {
+          this.log("warn", `${rec.name}: prompt fragment failed: ${(err as Error)?.message ?? err}`);
+          continue;
+        }
+        if (typeof text !== "string" || !text.trim()) continue;
+        text = text.trim();
+        if (text.length > f.maxChars) text = text.slice(0, f.maxChars);
+        if (text.length > left) text = text.slice(0, left);
+        if (!text) continue;
+        out.push(text);
+        left -= text.length + 2; // "\n\n" between parts
+      }
+    }
+    return out;
+  }
+
+  /** MCP servers registered by plugins (applied in a later version). */
+  mcpServers(): Array<{ plugin: string; name: string; def: McpServerDef }> {
+    return this.active().flatMap((rec) => rec.reg.mcpServers.map((m) => ({ plugin: rec.name, ...m })));
+  }
+
+  /** Start ctx.schedule() timers. A run is skipped while the previous one is still going. */
+  startSchedules(): void {
+    for (const rec of this.active()) {
+      for (const job of rec.reg.schedules) {
+        if (!Number.isFinite(job.everyMs) || job.everyMs < MIN_SCHEDULE_MS || typeof job.fn !== "function") {
+          this.log("warn", `${rec.name}: schedule every ${job.everyMs} ms skipped (minimum ${MIN_SCHEDULE_MS} ms)`);
+          continue;
+        }
+        let running = false;
+        const t = setInterval(async () => {
+          if (running || rec.state !== "loaded") return;
+          running = true;
+          try {
+            await job.fn();
+          } catch (err) {
+            this.log("warn", `${rec.name}: scheduled job failed: ${(err as Error)?.message ?? err}`);
+          } finally {
+            running = false;
+          }
+        }, job.everyMs);
+        (t as any).unref?.();
+        this.timers.push(t);
+      }
+    }
+  }
+
+  stopSchedules(): void {
+    for (const t of this.timers) clearInterval(t);
+    this.timers = [];
   }
 
   /** Text for the /plugins command. */

@@ -70,6 +70,51 @@ function buildMessageLink(
 }
 
 const ROUTER_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+/** Built-in commands shown in the Telegram menu (setMyCommands). */
+const BOT_MENU_COMMANDS: ReadonlyArray<{ command: string; description: string }> = [
+  { command: "help", description: "Справка (разделы кнопками)" },
+  { command: "status", description: "Активные процессы + настройки" },
+  { command: "model", description: "Модель Claude (без arg — кнопки)" },
+  { command: "effort", description: "Thinking effort (без arg — кнопки)" },
+  { command: "account", description: "Режим авторизации Claude" },
+  { command: "provider", description: "Провайдер топика (без arg — кнопки)" },
+  { command: "topics", description: "Список живых процессов" },
+  { command: "alive", description: "Что делает текущий процесс" },
+  { command: "cancel", description: "Отменить процесс топика" },
+  { command: "killall", description: "Убить все процессы" },
+  { command: "pause", description: "Пауза бота" },
+  { command: "resume", description: "Снять паузу" },
+  { command: "quiet", description: "Замьютить топик на N минут" },
+  { command: "reset", description: "Сбросить сессию топика" },
+  { command: "memory", description: "Статистика памяти топика" },
+  { command: "compact", description: "Компрессия контекста" },
+  { command: "rules", description: "Правила оформления в TG" },
+  { command: "remind", description: "Создать напоминание" },
+  { command: "reminders", description: "Список напоминаний" },
+  { command: "unremind", description: "Отменить напоминание" },
+  { command: "loop", description: "Повторяющаяся задача: /loop 6h <text>" },
+  { command: "loops", description: "Список /loop задач топика (или all)" },
+  { command: "unloop", description: "Снять /loop задачу" },
+  { command: "ttl", description: "TTL в минутах (без arg — кнопки)" },
+  { command: "name", description: "Переименовать топик" },
+  { command: "mode", description: "Режим группы (active|mention-only)" },
+  { command: "uptime", description: "Аптайм роутера" },
+  { command: "version", description: "Ветка + коммит" },
+  { command: "whoami", description: "Моё id + аккаунт" },
+  { command: "project", description: "Путь к проекту топика" },
+  { command: "runner", description: "Статус sidecar-демона" },
+  { command: "logs", description: "Последние строки лога" },
+];
+
+/**
+ * Every built-in command name, menu or not. A plugin command with one of
+ * these names is ignored (the built-in one always wins).
+ */
+const BUILTIN_COMMANDS: ReadonlySet<string> = new Set([
+  ...BOT_MENU_COMMANDS.map((c) => c.command),
+  "help", "start", "kill", "plugins", "vision", "settings", "menu", "remindme", "loopall",
+]);
+
 const CORE_VERSION: string = (() => {
   try { return String(JSON.parse(readFileSync(join(ROUTER_ROOT, "package.json"), "utf-8")).version ?? "0.0.0"); }
   catch { return "0.0.0"; }
@@ -993,6 +1038,12 @@ export class Router {
           }
         }
 
+        // Plugin routes: /plugins/<name>/..., loopback only (see PluginManager.handleHttp).
+        if (u.pathname.startsWith("/plugins/")) {
+          const res = await this.plugins.handleHttp(req, server.requestIP(req)?.address ?? "");
+          if (res) return res;
+        }
+
         if (u.pathname !== "/health") {
           return new Response("not found", { status: 404 });
         }
@@ -1886,7 +1937,7 @@ export class Router {
     // Передаём память через --append-system-prompt НА КАЖДОМ вызове,
     // потому что claude не сохраняет --append-system-prompt при --resume.
     // Это решает проблему «бот забывает контекст после рестарта/TTL».
-    const systemPromptFragment = this.buildSystemPromptFragment(mapping.project, mapping.name, mapping.model, mapping.contextFiles, this.topicProvider(mapping));
+    const systemPromptFragment = this.buildSystemPromptFragment(mapping.project, mapping.name, mapping.model, mapping.contextFiles, this.topicProvider(mapping), topicKey);
 
     // --- Inject recent message history for new sessions ---
     // При --resume Claude уже видит историю из сессии. При новой сессии
@@ -2455,7 +2506,7 @@ export class Router {
     return lines.join("\n");
   }
 
-  private buildSystemPromptFragment(projectPath: string, projectName: string, model?: string, contextFiles?: string[], provider: ProviderConfig = CLAUDE_PROVIDER): string {
+  private buildSystemPromptFragment(projectPath: string, projectName: string, model?: string, contextFiles?: string[], provider: ProviderConfig = CLAUDE_PROVIDER, topicKey?: string): string {
     const parts: string[] = [];
     parts.push(`Ты работаешь внутри TeleClaude, в проекте «${projectName}».`);
     parts.push(`Корень проекта: ${projectPath}`);
@@ -2607,6 +2658,12 @@ export class Router {
         const fullPath = join(MEMORY_BASE_DIR, relPath);
         tryAppend(relPath, fullPath, Math.max(perFileLimit, 300));
       }
+    }
+
+    // Plugin fragments go last and only into what is left of SOFT_LIMIT:
+    // plugins are cut, the core memory is not.
+    if (topicKey && this.plugins.active().some((p) => p.reg.fragments.length)) {
+      parts.push(...this.plugins.promptFragments(topicKey, remaining() - 2));
     }
 
     return parts.join("\n\n");
@@ -3029,7 +3086,7 @@ export class Router {
     const effectiveModel = modelOverride ?? mapping.model;
 
     const systemPromptFragment = this.buildSystemPromptFragment(
-      mapping.project, mapping.name, effectiveModel, mapping.contextFiles, this.topicProvider(mapping),
+      mapping.project, mapping.name, effectiveModel, mapping.contextFiles, this.topicProvider(mapping), topicKey,
     );
 
     const compactionPrompt = this.compactor.trackMessage(topicKey, userMessage.length);
@@ -3789,7 +3846,7 @@ export class Router {
       this.typingCoordinator.start(ctx.message!.chat.id, threadId);
 
       const sessionId = this.topicSessionId(topicKey, mapping);
-      const sysPrompt = this.buildSystemPromptFragment(mapping.project, mapping.name, mapping.model, undefined, this.topicProvider(mapping));
+      const sysPrompt = this.buildSystemPromptFragment(mapping.project, mapping.name, mapping.model, undefined, this.topicProvider(mapping), topicKey);
       let response: string;
       try {
         response = await this.spawnJob(
@@ -4592,6 +4649,21 @@ export class Router {
       return true;
     }
 
+    // Plugin commands (Plugin API v1). Built-ins above always match first.
+    {
+      const m = trimmed.match(/^\/([a-z0-9_]{1,32})(?:@\w+)?(?:\s+([\s\S]*))?$/i);
+      const pc = m ? this.plugins.findCommand(m[1]) : undefined;
+      if (pc) {
+        await this.plugins.runCommand(pc, {
+          topicKey, chatId, threadId,
+          args: (m![2] || "").trim(),
+          fromId: ctx.message?.from?.id,
+          reply: async (t: string) => { await this.sendLongMessageRaw(Number(chatId), threadId, t); },
+        });
+        return true;
+      }
+    }
+
     return false;
   }
 
@@ -4666,7 +4738,14 @@ export class Router {
       "  /effort [level] — thinking effort: low|medium|high|max (без аргумента — кнопки)",
       "  /ttl [N] — TTL в минутах (без аргумента — кнопки)",
       "  /name <имя> — переименовать топик",
+      ...this.pluginHelpLines(),
     ].join("\n");
+  }
+
+  private pluginHelpLines(): string[] {
+    const cmds = this.plugins.commands();
+    if (!cmds.length) return [];
+    return ["", "Плагины", ...cmds.map((c) => `  /${c.def.name} — ${c.def.description} (${c.plugin.name})`)];
   }
 
   /**
@@ -4733,48 +4812,25 @@ export class Router {
   public async loadPlugins(): Promise<void> {
     try {
       await this.plugins.load();
+      this.plugins.resolveCommands(BUILTIN_COMMANDS);
+      this.plugins.startSchedules();
+      const mcp = this.plugins.mcpServers();
+      if (mcp.length) {
+        console.warn(`[Plugins] registerMcpServer is not applied in ${CORE_VERSION} (planned for 0.4.1): ${mcp.map((m) => `${m.plugin}/${m.name}`).join(", ")}`);
+      }
     } catch (err) {
       console.error(`[Plugins] loader crashed, continuing without plugins: ${(err as Error)?.stack ?? err}`);
     }
   }
 
   private async setupBotCommands(): Promise<void> {
-    const commands = [
-      { command: "help", description: "Справка (разделы кнопками)" },
-      { command: "status", description: "Активные процессы + настройки" },
-      { command: "model", description: "Модель Claude (без arg — кнопки)" },
-      { command: "effort", description: "Thinking effort (без arg — кнопки)" },
-      { command: "account", description: "Режим авторизации Claude" },
-      { command: "provider", description: "Провайдер топика (без arg — кнопки)" },
-      { command: "topics", description: "Список живых процессов" },
-      { command: "alive", description: "Что делает текущий процесс" },
-      { command: "cancel", description: "Отменить процесс топика" },
-      { command: "killall", description: "Убить все процессы" },
-      { command: "pause", description: "Пауза бота" },
-      { command: "resume", description: "Снять паузу" },
-      { command: "quiet", description: "Замьютить топик на N минут" },
-      { command: "reset", description: "Сбросить сессию топика" },
-      { command: "memory", description: "Статистика памяти топика" },
-      { command: "compact", description: "Компрессия контекста" },
-      { command: "rules", description: "Правила оформления в TG" },
-      { command: "remind", description: "Создать напоминание" },
-      { command: "reminders", description: "Список напоминаний" },
-      { command: "unremind", description: "Отменить напоминание" },
-      { command: "loop", description: "Повторяющаяся задача: /loop 6h <text>" },
-      { command: "loops", description: "Список /loop задач топика (или all)" },
-      { command: "unloop", description: "Снять /loop задачу" },
-      { command: "ttl", description: "TTL в минутах (без arg — кнопки)" },
-      { command: "name", description: "Переименовать топик" },
-      { command: "mode", description: "Режим группы (active|mention-only)" },
-      { command: "uptime", description: "Аптайм роутера" },
-      { command: "version", description: "Ветка + коммит" },
-      { command: "whoami", description: "Моё id + аккаунт" },
-      { command: "project", description: "Путь к проекту топика" },
-      { command: "runner", description: "Статус sidecar-демона" },
-      { command: "logs", description: "Последние строки лога" },
-    ];
+    const commands: Array<{ command: string; description: string }> = [...BOT_MENU_COMMANDS];
     if (this.plugins.configured) {
       commands.push({ command: "plugins", description: "Плагины и их состояние" });
+      for (const c of this.plugins.commands()) {
+        if (commands.length >= 100) break; // Telegram limit
+        commands.push({ command: c.def.name, description: (c.def.description || c.plugin.name).slice(0, 256) });
+      }
     }
     try {
       await this.bot.api.setMyCommands(commands);
@@ -5027,6 +5083,7 @@ export class Router {
   }
 
   private shutdownCore(): void {
+    this.plugins.stopSchedules();
     if (this.healthServer) {
       try { this.healthServer.stop(true); } catch {}
     }
