@@ -1,6 +1,6 @@
 {
   "name": "claude-topic-router",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Telegram workspace for AI agents: each topic is a project with its own memory. Claude Code or any OpenAI-compatible model via OpenCode",
   "type": "module",
   "main": "src/index.ts",

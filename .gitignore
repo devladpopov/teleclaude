@@ -48,7 +48,10 @@ assets/
 
 # local drafts, agent settings, per-machine notes
 /CLAUDE.md
-/docs/
+/docs/*
+!/docs/PLUGINS.md
+!/docs/PROVIDERS.md
+!/docs/PROVIDERS.ru.md
 /habr-*.md
 .claude/
 
