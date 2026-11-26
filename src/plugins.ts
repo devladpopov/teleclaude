@@ -29,6 +29,12 @@ export const PLUGIN_API_VERSION = 1 as const;
 /** How long setup() may take before the plugin is marked failed. */
 export const SETUP_TIMEOUT_MS = 10_000;
 
+/** How long one hook call may take; after that the core goes on without it. */
+export const HOOK_TIMEOUT_MS = 2_000;
+
+/** This many hook errors or timeouts in a row disable the plugin until restart. */
+export const MAX_CONSECUTIVE_ERRORS = 5;
+
 // --- Contract ----------------------------------------------------------------
 
 export interface TeleclaudePlugin {
@@ -143,6 +149,8 @@ export interface PluginHost {
   topics(): ReadonlyArray<{ key: string; name: string; projectDir: string }>;
   sendToTopic(topicKey: string, text: string): Promise<void>;
   triggerTopic(topicKey: string, text: string, opts?: { model?: string; inbox?: boolean }): Promise<void>;
+  /** One message to the owner (first of telegram.allowedUsers). */
+  notifyOwner?(text: string): Promise<void>;
 }
 
 // --- Registry ----------------------------------------------------------------
@@ -173,6 +181,8 @@ export interface LoadedPlugin {
   error?: string;
   options: Record<string, unknown>;
   reg: PluginRegistrations;
+  /** Hook errors in a row; reset by any successful hook call. */
+  consecutiveErrors: number;
 }
 
 function emptyRegistrations(): PluginRegistrations {
@@ -209,6 +219,19 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
     timer = setTimeout(() => rej(new Error(`${what} timed out after ${ms} ms`)), ms);
   });
   return Promise.race([p, t]).finally(() => clearTimeout(timer));
+}
+
+/** Merge a spawn:before result, ignoring fields of the wrong type. */
+export function applySpawnPatch(req: SpawnRequest, patch: SpawnPatch): SpawnRequest {
+  const out = { ...req };
+  if (typeof patch.model === "string" && patch.model.trim()) out.model = patch.model.trim();
+  if (typeof patch.effort === "string" && patch.effort.trim()) out.effort = patch.effort.trim();
+  if (typeof patch.resume === "boolean") out.resume = patch.resume;
+  if (typeof patch.maxTurns === "number" && Number.isFinite(patch.maxTurns) && patch.maxTurns >= 1) {
+    out.maxTurns = Math.floor(patch.maxTurns);
+  }
+  if (typeof patch.extraPrompt === "string") out.extraPrompt = patch.extraPrompt;
+  return out;
 }
 
 export class PluginManager {
@@ -284,6 +307,7 @@ export class PluginManager {
       state: "failed",
       options: entry.options && typeof entry.options === "object" ? entry.options : {},
       reg: emptyRegistrations(),
+      consecutiveErrors: 0,
     };
     if (entry.enabled === false) {
       rec.state = "disabled";
@@ -375,6 +399,98 @@ export class PluginManager {
         (hooks[event] ??= []).push(fn);
       },
     };
+  }
+
+  // --- Hooks ---------------------------------------------------------------
+
+  /** True if any loaded plugin listens to the event. */
+  hasHooks(event: PluginEventName): boolean {
+    return this.active().some((p) => (p.reg.hooks[event]?.length ?? 0) > 0);
+  }
+
+  /**
+   * One hook call: try/catch + timeout. Returns ok=false on error or timeout
+   * (the caller keeps the value it had before this plugin). Counts errors in
+   * a row and disables the plugin at MAX_CONSECUTIVE_ERRORS.
+   */
+  private async call<T>(rec: LoadedPlugin, event: PluginEventName, fn: () => T | Promise<T>): Promise<{ ok: boolean; value?: T }> {
+    try {
+      const value = await withTimeout(Promise.resolve().then(fn), HOOK_TIMEOUT_MS, `hook ${event}`);
+      rec.consecutiveErrors = 0;
+      return { ok: true, value };
+    } catch (err) {
+      rec.consecutiveErrors++;
+      const msg = (err as Error)?.message ?? String(err);
+      this.log("warn", `${rec.name}: ${event} failed (${rec.consecutiveErrors}/${MAX_CONSECUTIVE_ERRORS} in a row): ${msg}`);
+      if (rec.consecutiveErrors >= MAX_CONSECUTIVE_ERRORS && rec.state === "loaded") {
+        rec.state = "disabled";
+        rec.error = `disabled after ${MAX_CONSECUTIVE_ERRORS} hook errors in a row, last: ${msg}`;
+        this.log("error", `${rec.name}: ${rec.error}. Restart the router to enable it again.`);
+        const note = `Плагин ${rec.name} отключён до перезапуска: ${MAX_CONSECUTIVE_ERRORS} ошибок подряд в хуках. Последняя: ${msg}`;
+        this.host.notifyOwner?.(note).catch((e) => this.log("warn", `notifyOwner failed: ${(e as Error).message}`));
+      }
+      return { ok: false };
+    }
+  }
+
+  /** Handlers of an event, in plugins.json order, skipping plugins disabled meanwhile. */
+  private *handlers<E extends PluginEventName>(event: E): Generator<[LoadedPlugin, PluginEvents[E]]> {
+    for (const rec of this.active()) {
+      for (const fn of (rec.reg.hooks[event] ?? []) as Array<PluginEvents[E]>) {
+        if (rec.state !== "loaded") break;
+        yield [rec, fn];
+      }
+    }
+  }
+
+  /** Read-only events: every handler is called, results ignored. */
+  async emit<E extends "message:received" | "spawn:after" | "director:tick" | "topic:created">(
+    event: E, payload: Parameters<PluginEvents[E]>[0],
+  ): Promise<void> {
+    for (const [rec, fn] of this.handlers(event)) {
+      await this.call(rec, event, () => (fn as (p: unknown) => unknown)(Object.freeze({ ...(payload as object) })));
+    }
+  }
+
+  /**
+   * spawn:before chain: each plugin gets the request as changed by the ones
+   * before it. A failing plugin leaves the request as it was.
+   */
+  async runSpawnBefore(req: SpawnRequest): Promise<SpawnRequest> {
+    let cur: SpawnRequest = { ...req };
+    for (const [rec, fn] of this.handlers("spawn:before")) {
+      const snapshot = Object.freeze({ ...cur });
+      const r = await this.call(rec, "spawn:before", () => fn(snapshot));
+      if (r.ok && r.value && typeof r.value === "object") cur = applySpawnPatch(cur, r.value as SpawnPatch);
+    }
+    return cur;
+  }
+
+  /** outgoing:format chain: a string result replaces the text. */
+  async runOutgoingFormat(topicKey: string, text: string): Promise<string> {
+    let cur = text;
+    for (const [rec, fn] of this.handlers("outgoing:format")) {
+      const r = await this.call(rec, "outgoing:format", () => fn({ topicKey, text: cur }));
+      if (r.ok && typeof r.value === "string") cur = r.value;
+    }
+    return cur;
+  }
+
+  /** director:summary: sections returned by plugins, in order. */
+  async collectSummary(date: string): Promise<string[]> {
+    const out: string[] = [];
+    for (const [rec, fn] of this.handlers("director:summary")) {
+      const r = await this.call(rec, "director:summary", () => fn({ date }));
+      if (r.ok && typeof r.value === "string" && r.value.trim()) out.push(r.value.trim());
+    }
+    return out;
+  }
+
+  /** shutdown: give every plugin a chance to close its resources. */
+  async shutdown(): Promise<void> {
+    for (const [rec, fn] of this.handlers("shutdown")) {
+      await this.call(rec, "shutdown", () => fn());
+    }
   }
 
   /** Text for the /plugins command. */

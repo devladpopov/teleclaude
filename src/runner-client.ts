@@ -16,6 +16,7 @@ import { cliModelArg, mcpConfigFlags, SPAWN_MCP_CONFIG, type Settings } from "./
 import type { AccountManager } from "./account-manager";
 import { resolveTopicMcpConfig } from "./browser-pool-client";
 import { buildProviderEnv, executorOfSession, type ProviderConfig } from "./providers";
+import { usageFromResultEvent, type LastRunInfo, type SpawnExtra } from "./process-manager";
 
 /** Provider of a topic for the next spawn; undefined = claude (default path). */
 export type ProviderResolver = (topicKey: string) => { provider: ProviderConfig; key?: string } | undefined;
@@ -59,6 +60,12 @@ export class RunnerClient {
   private onCleanup?: (topicKey: string) => void;
   private topicState = new Map<string, TopicState>();
   private topicQueues = new Map<string, Promise<unknown>>();
+  private lastRuns = new Map<string, LastRunInfo>();
+
+  /** Usage and outcome of the last finished spawn of a topic (Plugin API spawn:after). */
+  getLastRun(topicKey: string): LastRunInfo | undefined {
+    return this.lastRuns.get(topicKey);
+  }
   private cachedPort: number | null = null;
   private portFileLastCheck = 0;
   private providerResolver: ProviderResolver | null = null;
@@ -117,13 +124,14 @@ export class RunnerClient {
     appendSystemPrompt?: string,
     onProgress?: (ev: ProgressEvent) => void,
     onMessageBlock?: (text: string) => void,
-    effort?: string
+    effort?: string,
+    extra?: SpawnExtra
   ): Promise<string> {
     // Per-topic serialized queue (same pattern as ProcessManager)
     const prev = this.topicQueues.get(topicKey) ?? Promise.resolve();
     const task = prev.then(
-      () => this.runOne(topicKey, projectPath, message, sessionId, onData, model, appendSystemPrompt, onProgress, onMessageBlock, effort),
-      () => this.runOne(topicKey, projectPath, message, sessionId, onData, model, appendSystemPrompt, onProgress, onMessageBlock, effort)
+      () => this.runOne(topicKey, projectPath, message, sessionId, onData, model, appendSystemPrompt, onProgress, onMessageBlock, effort, extra),
+      () => this.runOne(topicKey, projectPath, message, sessionId, onData, model, appendSystemPrompt, onProgress, onMessageBlock, effort, extra)
     );
     this.topicQueues.set(topicKey, task.catch(() => {}));
     return task;
@@ -224,7 +232,8 @@ export class RunnerClient {
     appendSystemPrompt?: string,
     onProgress?: (ev: ProgressEvent) => void,
     onMessageBlock?: (text: string) => void,
-    effort?: string
+    effort?: string,
+    extra?: SpawnExtra
   ): Promise<string> {
     const effectiveModel = model || this.settings.processes.defaultModel;
 
@@ -256,7 +265,8 @@ export class RunnerClient {
     }
 
     // Determine session ID (same validation as ProcessManager)
-    const resumeId = isResumableSessionId(sessionId) ? sessionId : undefined;
+    const resumeId = isResumableSessionId(sessionId) && !extra?.fresh ? sessionId : undefined;
+    this.lastRuns.delete(topicKey);
 
     // Track topic state
     let state = this.topicState.get(topicKey);
@@ -344,6 +354,7 @@ export class RunnerClient {
         // Per-topic thinking effort (/effort). Runner прокидывает flags в CLI
         // как есть, поэтому изменений на стороне runner не требуется.
         ...(effort ? ["--effort", effort] : []),
+        ...(extra?.maxTurns && extra.maxTurns > 0 ? ["--max-turns", String(Math.floor(extra.maxTurns))] : []),
       ],
       claudePath: this.settings.processes.claudePath,
       idleTimeoutMinutes: this.settings.processes.idleTimeoutMinutes ?? 5,
@@ -465,6 +476,14 @@ export class RunnerClient {
                   // Capture result text
                   if (event.type === "result" && typeof event.result === "string") {
                     resultText = event.result;
+                  }
+                  if (event.type === "result") {
+                    this.lastRuns.set(topicKey, {
+                      sessionId: typeof event.session_id === "string" ? event.session_id : undefined,
+                      usage: usageFromResultEvent(event),
+                      subtype: typeof event.subtype === "string" ? event.subtype : undefined,
+                      isError: event.is_error === true,
+                    });
                   }
                   // Detect "session gone" error from claude-cli. Happens when
                   // claude-cli's local session storage no longer has the

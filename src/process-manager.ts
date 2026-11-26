@@ -50,6 +50,35 @@ export function isResumableSessionId(id: string | undefined): id is string {
  * Описание текущей активности процесса для /alive и heartbeat.
  * Поля обновляются на каждом stream-json событии от claude.
  */
+/** Extra spawn options set by plugins (spawn:before). Absent = unchanged behaviour. */
+export interface SpawnExtra {
+  /** Claude --max-turns. */
+  maxTurns?: number;
+  /** Start a new session even if one could be resumed. */
+  fresh?: boolean;
+}
+
+/** Last finished spawn of a topic, for plugins (spawn:after). */
+export interface LastRunInfo {
+  sessionId?: string;
+  usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
+  /** result event subtype, e.g. "success", "error_max_turns". */
+  subtype?: string;
+  isError?: boolean;
+}
+
+export function usageFromResultEvent(event: any): LastRunInfo["usage"] {
+  const u = event?.usage;
+  if (!u || typeof u !== "object") return undefined;
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  return {
+    inputTokens: n(u.input_tokens),
+    outputTokens: n(u.output_tokens),
+    cacheReadTokens: n(u.cache_read_input_tokens),
+    cacheWriteTokens: n(u.cache_creation_input_tokens),
+  };
+}
+
 export interface ProcessStatus {
   active: boolean;
   startedAt: number | null;     // ms epoch старта текущего spawn
@@ -101,6 +130,12 @@ export class ProcessManager {
   // happens. Different topics still run in parallel.
   // Inspired by claudeclaw's enqueue(threadId) pattern.
   private topicQueues = new Map<string, Promise<unknown>>();
+  private lastRuns = new Map<string, LastRunInfo>();
+
+  /** Usage and outcome of the last finished spawn of a topic (Plugin API spawn:after). */
+  getLastRun(topicKey: string): LastRunInfo | undefined {
+    return this.lastRuns.get(topicKey);
+  }
 
   constructor(settings: Settings, accounts?: AccountManager) {
     this.settings = settings;
@@ -135,13 +170,14 @@ export class ProcessManager {
     appendSystemPrompt?: string,
     onProgress?: (ev: ProgressEvent) => void,
     onMessageBlock?: (text: string) => void,
-    effort?: string
+    effort?: string,
+    extra?: SpawnExtra
   ): Promise<string> {
     // Per-topic serialized queue.
     const prev = this.topicQueues.get(topicKey) ?? Promise.resolve();
     const task = prev.then(
-      () => this.runOne(topicKey, projectPath, message, sessionId, onData, model, appendSystemPrompt, onProgress, onMessageBlock, effort),
-      () => this.runOne(topicKey, projectPath, message, sessionId, onData, model, appendSystemPrompt, onProgress, onMessageBlock, effort)
+      () => this.runOne(topicKey, projectPath, message, sessionId, onData, model, appendSystemPrompt, onProgress, onMessageBlock, effort, extra),
+      () => this.runOne(topicKey, projectPath, message, sessionId, onData, model, appendSystemPrompt, onProgress, onMessageBlock, effort, extra)
     );
     this.topicQueues.set(topicKey, task.catch(() => {}));
     return task;
@@ -157,7 +193,8 @@ export class ProcessManager {
     appendSystemPrompt?: string,
     onProgress?: (ev: ProgressEvent) => void,
     onMessageBlock?: (text: string) => void,
-    effort?: string
+    effort?: string,
+    extra?: SpawnExtra
   ): Promise<string> {
     // Check concurrent limit
     const activeCount = Array.from(this.processes.values()).filter(p => p.process !== null).length;
@@ -170,7 +207,7 @@ export class ProcessManager {
     managed.lastActivity = Date.now();
     this.resetTTL(managed);
 
-    return this.executeCommand(managed, message, onData, model, appendSystemPrompt, onProgress, onMessageBlock, effort);
+    return this.executeCommand(managed, message, onData, model, appendSystemPrompt, onProgress, onMessageBlock, effort, extra);
   }
 
   private getOrCreate(topicKey: string, projectPath: string, sessionId?: string): ManagedProcess {
@@ -210,7 +247,8 @@ export class ProcessManager {
     appendSystemPrompt?: string,
     onProgress?: (ev: ProgressEvent) => void,
     onMessageBlock?: (text: string) => void,
-    effort?: string
+    effort?: string,
+    extra?: SpawnExtra
   ): Promise<string> {
     // Write message to temp file to avoid Windows command line length limits
     const tmpDir = resolve(managed.projectPath, ".tmp");
@@ -265,9 +303,10 @@ export class ProcessManager {
     // прошлой архитектуры, их игнорируем. Если id невалиден — стартуем
     // новую сессию (без --resume и без --continue), чтобы избежать
     // кросс-контаминации, как было с `--continue`.
-    if (isResumableSessionId(managed.sessionId)) {
+    if (isResumableSessionId(managed.sessionId) && !extra?.fresh) {
       args.push("--resume", managed.sessionId);
     }
+    if (extra?.maxTurns && extra.maxTurns > 0) args.push("--max-turns", String(Math.floor(extra.maxTurns)));
 
     // --append-system-prompt НА КАЖДЫЙ вызов — потому что claude его не
     // сохраняет между --resume. Сюда роутер кладёт SOUL/память/границы.
@@ -442,6 +481,12 @@ export class ProcessManager {
           if (typeof event.result === "string") {
             resultText = event.result;
           }
+          this.lastRuns.set(managed.topicKey, {
+            sessionId: typeof event.session_id === "string" ? event.session_id : undefined,
+            usage: usageFromResultEvent(event),
+            subtype: typeof event.subtype === "string" ? event.subtype : undefined,
+            isError: event.is_error === true,
+          });
         }
 
         if (onProgress) {

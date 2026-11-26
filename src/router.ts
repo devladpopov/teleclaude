@@ -41,7 +41,8 @@ import {
 import { uploadToDashboardHost, downloadFromDashboardHost, type DashboardSyncConfig } from "./dashboard-sync";
 import { KnowledgeBaseHook } from "./kb-hook.js";
 import { RealtimeExtractor } from "./realtime-extractor.js";
-import { PluginManager } from "./plugins";
+import { PluginManager, type SpawnRequest as PluginSpawnRequest } from "./plugins";
+import type { SpawnExtra } from "./process-manager";
 import { TELECLAUDE_HOME } from "./providers";
 
 /**
@@ -423,6 +424,10 @@ export class Router {
       settings: () => this.settings,
       topics: () => Object.entries(this.topics.topics).map(([key, m]) => ({ key, name: m.name, projectDir: m.project })),
       sendToTopic,
+      notifyOwner: async (text) => {
+        const owner = this.settings.telegram.allowedUsers[0];
+        if (owner) await this.bot.api.sendMessage(owner, text);
+      },
       triggerTopic: async (topicKey, text, opts) => {
         // inbox: deliver as a plain message, do not wake Claude.
         if (opts?.inbox) {
@@ -685,6 +690,11 @@ export class Router {
         // Send daily summary to DIRECTOR_SUMMARY_TOPIC ("chatId:threadId").
         const summaryTopic = process.env.DIRECTOR_SUMMARY_TOPIC;
         if (!summaryTopic) return;
+        // Plugin API: director:summary sections are appended.
+        if (this.plugins.hasHooks("director:summary")) {
+          const sections = await this.plugins.collectSummary(new Date().toISOString().slice(0, 10));
+          if (sections.length) summary = [summary, ...sections].join("\n\n");
+        }
         const [summaryChat, summaryThread] = summaryTopic.split(":");
         const SUMMARY_CHAT_ID = Number(summaryChat);
         const SUMMARY_THREAD_ID = summaryThread ? Number(summaryThread) : undefined;
@@ -701,6 +711,9 @@ export class Router {
         this.lastTickAt = Date.now();
         this.tickCount++;
         this.lastTickRegistry = registry;
+        if (this.plugins.hasHooks("director:tick")) {
+          void this.plugins.emit("director:tick", { registry });
+        }
       },
       onDashboardUpdate: async (_dashboard) => {
         // Sync off (no DASHBOARD_SYNC_REMOTE): the upload helpers are no-ops.
@@ -1286,6 +1299,16 @@ export class Router {
 
     const chatId = msg.chat.id.toString();
     const threadId = msg.message_thread_id;
+
+    // Plugin API: message:received (read-only), before the topic queue.
+    if (this.plugins.hasHooks("message:received")) {
+      await this.plugins.emit("message:received", {
+        topicKey: this.buildTopicKey(chatId, threadId),
+        text: msg.text || msg.caption || "",
+        fromId: senderId,
+        messageId: msg.message_id,
+      });
+    }
 
     // Private messages - route as chatId:general (same pipeline as group topics)
 
@@ -2003,7 +2026,7 @@ export class Router {
     try {
       while (true) {
         try {
-          response = await this.processManager.sendMessage(
+          response = await this.spawnJob(
             topicKey,
             mapping.project,
             fullMessage,
@@ -2274,6 +2297,10 @@ export class Router {
 
     this.topics.topics[topicKey] = mapping;
     saveTopics(this.topics);
+
+    if (wasNew && this.plugins.hasHooks("topic:created")) {
+      await this.plugins.emit("topic:created", { topicKey, name: mapping.name, projectDir: mapping.project });
+    }
 
     let replyText: string;
     if (historical) {
@@ -2808,6 +2835,10 @@ export class Router {
    */
   private async sendLongMessageRaw(chatId: number, threadId: number | undefined, text: string): Promise<number | undefined> {
     const MAX_LEN = 4000; // Leave some room under Telegram's 4096
+    // Plugin API: outgoing:format may rewrite the text before splitting.
+    if (this.plugins.hasHooks("outgoing:format")) {
+      text = await this.plugins.runOutgoingFormat(this.buildTopicKey(String(chatId), threadId), text);
+    }
     const chunks = splitRespectingFences(text, MAX_LEN);
     let lastMsgId: number | undefined;
 
@@ -2906,6 +2937,68 @@ export class Router {
    * Returns { ok, rateLimited, error }.  Director uses rateLimited to
    * defer the topic and pause the originating account.
    */
+  /**
+   * Every spawn goes through here. Without spawn hooks the call is passed to
+   * the executor unchanged (same arguments, byte for byte). With hooks:
+   * spawn:before may change model, effort, resume, maxTurns and add an extra
+   * prompt; spawn:after gets usage, duration and how the job ended.
+   */
+  private async spawnJob(
+    topicKey: string,
+    projectPath: string,
+    message: string,
+    sessionId: string | undefined,
+    onData: ((chunk: string, accumulated: string) => void) | undefined,
+    model: string | undefined,
+    appendSystemPrompt: string | undefined,
+    onProgress: ((ev: any) => void) | undefined,
+    onMessageBlock: ((text: string) => void) | undefined,
+    effort: string | undefined,
+  ): Promise<string> {
+    const before = this.plugins.hasHooks("spawn:before");
+    const after = this.plugins.hasHooks("spawn:after");
+    if (!before && !after) {
+      return this.processManager.sendMessage(
+        topicKey, projectPath, message, sessionId, onData, model, appendSystemPrompt, onProgress, onMessageBlock, effort,
+      );
+    }
+    const executor = this.topicProvider(this.topics.topics[topicKey]).executor;
+    let req: PluginSpawnRequest = { topicKey, executor, model, effort, resume: !!sessionId };
+    if (before) req = await this.plugins.runSpawnBefore(req);
+
+    let prompt = appendSystemPrompt;
+    if (req.extraPrompt) prompt = prompt ? `${prompt}\n\n${req.extraPrompt}` : req.extraPrompt;
+    const extra: SpawnExtra | undefined = req.maxTurns || !req.resume
+      ? { maxTurns: req.maxTurns, fresh: !req.resume || undefined }
+      : undefined;
+    const resumeId = req.resume ? sessionId : undefined;
+
+    const t0 = Date.now();
+    let reason = "success";
+    let resultText: string | undefined;
+    try {
+      resultText = await this.processManager.sendMessage(
+        topicKey, projectPath, message, resumeId, onData, req.model, prompt, onProgress, onMessageBlock, req.effort,
+        ...(extra ? [extra] : []),
+      );
+      return resultText;
+    } catch (err) {
+      const m = (err as Error)?.message ?? "";
+      reason = /idle timeout/i.test(m) ? "timeout" : /cancel|abort|killed/i.test(m) ? "cancelled" : "error";
+      throw err;
+    } finally {
+      if (after) {
+        const last = this.processManager.getLastRun(topicKey);
+        if (reason === "success" && last?.isError) reason = last.subtype || "error";
+        else if (reason === "success" && last?.subtype && last.subtype !== "success") reason = last.subtype;
+        void this.plugins.emit("spawn:after", {
+          topicKey, request: req, sessionId: last?.sessionId, usage: last?.usage,
+          durationMs: Date.now() - t0, reason, resultText,
+        });
+      }
+    }
+  }
+
   public async triggerTopicAuto(opts: {
     topicKey: string;
     text: string;
@@ -2999,7 +3092,7 @@ export class Router {
     try {
       while (true) {
         try {
-          response = await this.processManager.sendMessage(
+          response = await this.spawnJob(
             topicKey,
             mapping.project,
             fullMessage,
@@ -3699,7 +3792,7 @@ export class Router {
       const sysPrompt = this.buildSystemPromptFragment(mapping.project, mapping.name, mapping.model, undefined, this.topicProvider(mapping));
       let response: string;
       try {
-        response = await this.processManager.sendMessage(
+        response = await this.spawnJob(
           topicKey, mapping.project, fullMessage, sessionId, undefined, mapping.model, sysPrompt,
           undefined, undefined, mapping.effort
         );
@@ -4918,8 +5011,22 @@ export class Router {
     console.log("[Router] Settings saved");
   }
 
+  private shutdownStarted = false;
+
   private shutdown(): void {
+    if (this.shutdownStarted) return;
+    this.shutdownStarted = true;
     console.log("[Router] Shutting down...");
+    if (this.plugins.hasHooks("shutdown")) {
+      // Plugins get up to 3 s in total to close their resources.
+      const cap = new Promise<void>((r) => setTimeout(r, 3_000));
+      void Promise.race([this.plugins.shutdown(), cap]).finally(() => this.shutdownCore());
+      return;
+    }
+    this.shutdownCore();
+  }
+
+  private shutdownCore(): void {
     if (this.healthServer) {
       try { this.healthServer.stop(true); } catch {}
     }
