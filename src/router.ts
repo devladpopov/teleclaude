@@ -45,6 +45,9 @@ import { PluginManager, type SpawnRequest as PluginSpawnRequest } from "./plugin
 import type { SpawnExtra } from "./process-manager";
 import { TELECLAUDE_HOME } from "./providers";
 
+/** Bot API server. Default: Telegram cloud; set TELEGRAM_API_ROOT for a local Bot API server (or a test double). */
+const TELEGRAM_API_ROOT = (process.env.TELEGRAM_API_ROOT || "https://api.telegram.org").replace(/\/+$/, "");
+
 /**
  * Строит ссылку на сообщение в Telegram.
  *
@@ -442,7 +445,7 @@ export class Router {
   public plugins!: PluginManager;
 
   constructor(botToken: string, settings: Settings) {
-    this.bot = new Bot(botToken);
+    this.bot = new Bot(botToken, { client: { apiRoot: TELEGRAM_API_ROOT } });
     // Автоматический ретрай всех API-запросов (Bun на Windows переодически
     // ловит ECONNRESET / ConnectionClosed при fetch к api.telegram.org —
     // известный баг Bun, oven-sh/bun#5363, #9881, #6197). Плагин ретраит
@@ -1435,7 +1438,7 @@ export class Router {
         const tmpDir = resolve(this.settings.projectsRoot, ".tmp");
         if (!existsSync(tmpDir)) mkdirSync(tmpDir, { recursive: true });
         const filePath = resolve(tmpDir, `photo-${ts}.${ext}`);
-        const fileUrl = `https://api.telegram.org/file/bot${this.bot.token}/${file.file_path}`;
+        const fileUrl = `${TELEGRAM_API_ROOT}/file/bot${this.bot.token}/${file.file_path}`;
         const response = await fetch(fileUrl);
         const buffer = Buffer.from(await response.arrayBuffer());
         writeFileSync(filePath, buffer);
@@ -1469,7 +1472,7 @@ export class Router {
         const tmpDir = resolve(this.settings.projectsRoot, ".tmp");
         if (!existsSync(tmpDir)) mkdirSync(tmpDir, { recursive: true });
         const videoPath = resolve(tmpDir, `video-${ts}.${ext}`);
-        const fileUrl = `https://api.telegram.org/file/bot${this.bot.token}/${file.file_path}`;
+        const fileUrl = `${TELEGRAM_API_ROOT}/file/bot${this.bot.token}/${file.file_path}`;
         const response = await fetch(fileUrl);
         const buffer = Buffer.from(await response.arrayBuffer());
         writeFileSync(videoPath, buffer);
@@ -1585,7 +1588,7 @@ export class Router {
         console.log(`[Router] Audio file: tg_path=${file.file_path}, resolved_ext=${ext}, mime=${(msg.audio || msg.voice || msg.document)?.mime_type || "?"}, fname=${(msg.audio || msg.document)?.file_name || "-"}`);
 
         // Download file
-        const fileUrl = `https://api.telegram.org/file/bot${this.bot.token}/${file.file_path}`;
+        const fileUrl = `${TELEGRAM_API_ROOT}/file/bot${this.bot.token}/${file.file_path}`;
         const response = await fetch(fileUrl);
         const buffer = Buffer.from(await response.arrayBuffer());
 
@@ -1713,7 +1716,7 @@ export class Router {
         const tmpDir = resolve(this.settings.projectsRoot, ".tmp");
         if (!existsSync(tmpDir)) mkdirSync(tmpDir, { recursive: true });
         const filePath = resolve(tmpDir, `doc-${ts}-${safeName}`);
-        const fileUrl = `https://api.telegram.org/file/bot${this.bot.token}/${file.file_path}`;
+        const fileUrl = `${TELEGRAM_API_ROOT}/file/bot${this.bot.token}/${file.file_path}`;
         const response = await fetch(fileUrl);
         const buffer = Buffer.from(await response.arrayBuffer());
         writeFileSync(filePath, buffer);

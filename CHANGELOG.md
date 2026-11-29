@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/plugins`: loaded plugins with version and state (`loaded`, `failed`, `disabled`).
 - `examples/plugin-hello`: `/hello` and a spawn counter.
 - `docs/PROVIDERS.md` (and `docs/PROVIDERS.ru.md`): the Providers section moved out of the README.
+- `TELEGRAM_API_ROOT` (optional): Bot API server for a local `telegram-bot-api` or a test double; default `https://api.telegram.org`.
 
 ### Changed
 

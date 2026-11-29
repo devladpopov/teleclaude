@@ -7,6 +7,8 @@ package-lock.json
 config/*.json
 !config/*.example.json
 config/*.bak.*
+# license and key files some plugins read from config/
+config/*.key
 
 # logs
 logs/
