@@ -503,8 +503,8 @@ export interface DirectorConfig {
   /**
    * Allowlist of Telegram chat IDs Director is allowed to auto-trigger.
    * Topics outside this list are still scanned (so the dashboard reflects
-   * their state) but never auto-pinged. Default: only "и так сойдёт"
-   * supergroup. Other groups (popov-otlozhka, content groups, etc.) get
+   * their state) but never auto-pinged. Default: only the main
+   * supergroup. Other groups (drafts, content groups, etc.) get
    * read-only treatment.
    */
   allowedChatIds?: string[];
