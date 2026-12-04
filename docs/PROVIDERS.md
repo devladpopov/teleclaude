@@ -32,3 +32,5 @@ Any other OpenAI-compatible endpoint works the same way. Providers are listed in
 - **Limits.** A 429 or quota error from any provider is handled like a Claude limit. Director pauses only that provider's topics until the window resets; topics on other providers keep working. TeleClaude never changes the provider by itself; that is always your `/provider` command.
 - **Requirements.** `opencode` in `PATH` (`npm i -g opencode-ai`) or `processes.opencodePath` in `config/settings.json`, and `runner.enabled: true`: other executors run only through the runner.
 - **MCP.** The servers from `spawn-mcp-config.json` (reminders, `trigger_topic`, browser) are converted into OpenCode's `mcp` config for every job, so cross-topic work and reminders behave the same. OpenCode names the tools `<server>_<tool>` (for example `router-mcp_trigger_topic`).
+
+Session history of OpenCode is kept in `~/.local/share/opencode`; back it up together with `~/.claude/projects`.
