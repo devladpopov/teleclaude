@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, executor-opencode]
+    branches: [main, executor-opencode, plugin-api]
   pull_request:
   workflow_dispatch:
 
@@ -21,6 +21,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.14
+
+      - name: Leak check
+        run: bun scripts/leak-check.ts
 
       - name: Install (router)
         run: bun install

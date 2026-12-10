@@ -27,13 +27,35 @@ function Write-Log($msg) {
   Add-Content -Path $LogFile -Value $line -Encoding UTF8
 }
 
-# --- single-instance lock ----------------------------------------------------
+# --- single-instance lock -----------------------------------------------
+# 2026-12-03: a lock is only honoured if its pid is still THIS daemon. After a
+# reboot Windows reuses pids (03.12 pid 6604 from the lock belonged to svchost
+# and the daemon exited three times). Owner must be powershell/pwsh, its
+# command line must contain the script name, and it must have started before
+# the lock file was written.
+function Test-LockOwnerAlive([string]$Path, [string]$ScriptTag) {
+  $raw = Get-Content $Path -TotalCount 1 -ErrorAction SilentlyContinue
+  $lockPid = 0
+  if (-not [int]::TryParse("$raw".Trim(), [ref]$lockPid) -or $lockPid -le 0) { return $false }
+  if ($lockPid -eq $PID) { return $false }
+  $p = Get-CimInstance Win32_Process -Filter "ProcessId=$lockPid" -ErrorAction SilentlyContinue
+  if (-not $p) { return $false }
+  if ($p.Name -notmatch '^(powershell|pwsh)\.exe$') { return $false }
+  if ($p.CommandLine -and ($p.CommandLine -notlike "*$ScriptTag*")) { return $false }
+  try {
+    $lockTime = (Get-Item $Path).LastWriteTime
+    if ($p.CreationDate -and $p.CreationDate -gt $lockTime.AddSeconds(5)) { return $false }
+  } catch {}
+  return $true
+}
 if (Test-Path $LockFile) {
-  $oldPid = Get-Content $LockFile -ErrorAction SilentlyContinue
-  if ($oldPid -and (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {
+  if (Test-LockOwnerAlive $LockFile 'chrome-devtools-mcp-daemon') {
+    $oldPid = (Get-Content $LockFile -TotalCount 1).Trim()
     Write-Log "Already running (pid=$oldPid). Exiting."
     exit 0
   }
+  $stale = Get-Content $LockFile -TotalCount 1 -ErrorAction SilentlyContinue
+  Write-Log "Stale lock (pid=$stale is not this daemon), taking over."
   Remove-Item $LockFile -ErrorAction SilentlyContinue
 }
 Set-Content -Path $LockFile -Value $PID -Encoding ASCII

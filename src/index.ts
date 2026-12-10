@@ -4,7 +4,7 @@ import { loadSettings, getBotToken } from "./config";
 import { Router } from "./router";
 
 console.log("===========================================");
-console.log("  Claude Topic Router v0.1.0");
+console.log(`  TeleClaude v${JSON.parse(readFileSync(resolve(import.meta.dir, "..", "package.json"), "utf-8")).version}`);
 console.log("  Telegram topics → Claude Code processes");
 console.log("===========================================");
 
