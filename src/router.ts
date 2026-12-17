@@ -1,5 +1,6 @@
 import { Bot, InlineKeyboard, type Context } from "grammy";
 import { run, type RunnerHandle } from "@grammyjs/runner";
+import { SpawnRetryScheduler, DiskGuard, RETRY_DELAYS_MIN, isInfraSpawnError } from "./spawn-retry";
 import { autoRetry } from "@grammyjs/auto-retry";
 import { existsSync, writeFileSync, readFileSync, mkdirSync, copyFileSync, readdirSync } from "fs";
 import { resolve, join, dirname } from "path";
@@ -412,6 +413,23 @@ export class Router {
   private runnerHandle?: RunnerHandle;
   // Dynamic topic name cache: "chatId:threadId" → name
   private topicNameCache = new Map<string, string>();
+
+  private spawnRetry!: SpawnRetryScheduler;
+  private diskGuard?: DiskGuard;
+
+  private retryDelays(): number[] {
+    const d = this.settings.reliability?.retryDelaysMin;
+    return Array.isArray(d) && d.length && d.every((x: unknown) => typeof x === "number" && Number.isFinite(x) && x > 0 && x <= 1440) ? d : RETRY_DELAYS_MIN;
+  }
+
+  /** Alert for reliability events: the configured alert topic, else the log. */
+  private async sendReliabilityAlert(text: string): Promise<void> {
+    const key = this.settings.reliability?.alertTopicKey;
+    if (!key || !key.includes(":")) { console.warn(`[reliability] ${text}`); return; }
+    const [chatIdStr, threadIdStr] = key.split(":");
+    const threadId = threadIdStr === "general" ? undefined : Number(threadIdStr);
+    await this.bot.api.sendMessage(Number(chatIdStr), text, { message_thread_id: threadId } as any);
+  }
   // Pending text context per topic (for "text then audio" workflow)
   // key = topicKey, value = { text, timestamp }
   private pendingContext = new Map<string, { text: string; ts: number }>();
@@ -458,6 +476,10 @@ export class Router {
       rethrowInternalServerErrors: true,
     }));
     this.settings = settings;
+    this.spawnRetry = new SpawnRetryScheduler({
+      retry: (topicKey, text, attempt, model) => this.triggerTopicAuto({ topicKey, text, retryAttempt: attempt, modelOverride: model }),
+      notify: (text) => this.sendReliabilityAlert(text),
+    }, this.retryDelays());
     this.topics = loadTopics();
     const sendToTopic = async (topicKey: string, text: string): Promise<void> => {
       const [chatIdStr, threadIdStr] = topicKey.split(":");
@@ -885,6 +907,16 @@ export class Router {
     // Start Director (тик каждые 15 мин, 0 токенов)
     this.director.start();
 
+    // Disk space guard (opt-in, settings.reliability.diskGuard.enabled)
+    const dg = this.settings.reliability?.diskGuard;
+    if (dg?.enabled) {
+      this.diskGuard = new DiskGuard({
+        drive: dg.drive, minFreeGb: dg.minFreeGb, intervalMin: dg.intervalMin, repeatHours: dg.repeatHours,
+        notify: (text) => this.sendReliabilityAlert(text),
+      });
+      this.diskGuard.start();
+    }
+
     // ─── /health endpoint on :7885 (Layer 3 of the safety pipeline) ─
     // The watchdog polls this BEFORE declaring a fresh start successful,
     // so it knows the router actually parsed topics.json and the Director
@@ -1105,7 +1137,7 @@ export class Router {
     // Bun-специфичные ECONNRESET на самом первом запросе он не
     // перехватывает (это ошибки на уровне fetch, а не HTTP-ответа).
     // Поэтому отдельно ретраим getMe с экспоненциальным backoff.
-    let me: Awaited<ReturnType<typeof this.bot.api.getMe>> | null = null;
+    let me: Awaited<ReturnType<Bot["api"]["getMe"]>> | null = null;
     for (let attempt = 1; attempt <= 6; attempt++) {
       try {
         me = await this.bot.api.getMe();
@@ -3063,6 +3095,8 @@ export class Router {
     topicKey: string;
     text: string;
     modelOverride?: string;
+    /** Retry number after an infrastructure spawn failure (SpawnRetryScheduler). */
+    retryAttempt?: number;
   }): Promise<{ ok: boolean; rateLimited: boolean; error?: string }> {
     const { topicKey, text, modelOverride } = opts;
 
@@ -3205,9 +3239,13 @@ export class Router {
 
     if (errorText) {
       // Surface the error in chat so the user sees what went wrong, then return.
-      const errMsg = rateLimited
-        ? `[Director auto] Аккаунт исчерпан. Топик отложен до сброса лимита.`
-        : `[Director auto] Ошибка спавна: ${errorText.slice(0, 300)}`;
+      // Infrastructure failures (disk, runner) are retried after 5 and 30 min,
+      // then one alert; see src/spawn-retry.ts.
+      let errMsg: string;
+      if (rateLimited) errMsg = `[Director auto] Аккаунт исчерпан. Топик отложен до сброса лимита.`;
+      else if (this.settings.reliability?.spawnRetry !== false && isInfraSpawnError(errorText)) {
+        errMsg = this.spawnRetry.onFailure(topicKey, mapping.name || topicKey, text, errorText, opts.retryAttempt ?? 0, modelOverride);
+      } else errMsg = `[Director auto] Ошибка спавна: ${errorText.slice(0, 300)}`;
       try {
         await this.bot.api.sendMessage(chatId, errMsg, { message_thread_id: threadId } as any);
       } catch {}
@@ -5093,6 +5131,8 @@ export class Router {
     this.memoryManager.stop();
     this.reminderScheduler.stop();
     this.recurringScheduler.stop();
+    this.spawnRetry.cancelAll();
+    this.diskGuard?.stop();
     this.processManager.shutdown();
     if (this.runnerHandle) {
       this.runnerHandle.stop();

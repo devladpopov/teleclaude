@@ -40,5 +40,11 @@
     "autoStart": true,
     "startupTimeoutSeconds": 90,
     "healthTimeoutMs": 1500
+  },
+  "reliability": {
+    "spawnRetry": true,
+    "retryDelaysMin": [5, 30],
+    "alertTopicKey": "",
+    "diskGuard": { "enabled": false, "minFreeGb": 5 }
   }
 }

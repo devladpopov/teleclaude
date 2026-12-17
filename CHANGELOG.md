@@ -5,6 +5,13 @@ All notable changes to TeleClaude are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Spawn retry.** When an automatic run fails because of the machine (disk full, runner down or busy), the topic gets a plain explanation and the run is retried after 5 and 30 minutes; after that one alert goes to `reliability.alertTopicKey` (or to the log). Model and session errors are not retried. Turn off with `reliability.spawnRetry: false`.
+- **Disk guard** (opt-in, `reliability.diskGuard.enabled`): one alert when free space drops below `minFreeGb` (default 5 GB), repeated every 6 hours while low, and one message when it is back to normal.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added
