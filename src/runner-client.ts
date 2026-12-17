@@ -14,6 +14,7 @@ import { readFileSync, existsSync } from "fs";
 import { fileURLToPath } from "url";
 import { cliModelArg, mcpConfigFlags, SPAWN_MCP_CONFIG, type Settings } from "./config";
 import type { AccountManager } from "./account-manager";
+import { FailStreak } from "./ops-alert";
 import { resolveTopicMcpConfig } from "./browser-pool-client";
 import { buildProviderEnv, executorOfSession, type ProviderConfig } from "./providers";
 import { usageFromResultEvent, type LastRunInfo, type SpawnExtra } from "./process-manager";
@@ -67,6 +68,10 @@ export class RunnerClient {
     return this.lastRuns.get(topicKey);
   }
   private cachedPort: number | null = null;
+  /** Service alert sink (set by the router, see src/ops-alert.ts). */
+  onAlert?: (key: string, text: string) => void;
+  /** Consecutive failures to submit a job; 503 (runner busy) is not a failure. */
+  private submitFails = new FailStreak(3);
   private portFileLastCheck = 0;
   private providerResolver: ProviderResolver | null = null;
 
@@ -375,8 +380,20 @@ export class RunnerClient {
 
       const data = await resp.json() as { jobId: string; pid?: number };
       jobId = data.jobId;
+      this.submitFails.ok();
     } catch (err) {
-      throw new Error(`Failed to submit job to runner: ${err instanceof Error ? err.message : err}`);
+      const reason = err instanceof Error ? err.message : String(err);
+      if (reason.startsWith("Runner returned 503")) this.submitFails.ok();
+      else if (this.submitFails.fail()) {
+        const port = this.cachedPort;
+        this.portFileLastCheck = 0; // re-read the runner port file on the next request
+        try {
+          this.onAlert?.("runner-submit-fail",
+            `the router failed to submit a job to the runner ${this.submitFails.count} times in a row ` +
+            `(port ${port}, last error: ${reason.slice(0, 300)}). Check that the runner process is up and listening on that port.`);
+        } catch { /* alerts must never break the spawn path */ }
+      }
+      throw new Error(`Failed to submit job to runner: ${reason}`);
     }
 
     // Update state

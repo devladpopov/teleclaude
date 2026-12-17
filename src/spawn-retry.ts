@@ -37,7 +37,7 @@ export interface RetryDeps {
   /** Run the topic again. attempt = retry number (1, 2, ...). */
   retry: (topicKey: string, text: string, attempt: number, model?: string) => Promise<unknown>;
   /** Final alert when retries are exhausted. */
-  notify: (text: string) => Promise<void>;
+  notify: (text: string, topicKey: string) => Promise<void>;
 }
 
 interface Pending { timer: ReturnType<typeof setTimeout>; attempt: number; dueAt: number }
@@ -85,6 +85,7 @@ export class SpawnRetryScheduler {
       .then(() => this.deps.notify(
         `[spawn-retry] Topic "${topicName}" (${topicKey}) does not start: ${total} attempts over ${Math.round(spanMin)} min failed. ` +
         `Cause: ${why}. Error: ${error.slice(0, 300)}. Task: ${text.slice(0, 200)}`,
+        topicKey,
       ))
       .catch((e) => console.error(`[spawn-retry] notify failed: ${(e as Error).message}`));
     return `Could not start Claude after ${total} attempts: ${why}. The alert has been sent; run the task again after the fix.`;
@@ -114,7 +115,7 @@ export interface DiskGuardOpts {
   minFreeGb?: number;       // 5
   intervalMin?: number;     // 10
   repeatHours?: number;     // 6
-  notify: (text: string) => Promise<void>;
+  notify: (text: string, kind: "low" | "ok") => Promise<void>;
   /** For tests. */
   freeGbFn?: (drive: string) => number | null;
 }
@@ -137,7 +138,7 @@ export class DiskGuard {
     const gb = (this.o.freeGbFn ?? freeGb)(drive);
     if (gb === null) return;
     const now = Date.now();
-    const send = (t: string) => Promise.resolve().then(() => this.o.notify(t))
+    const send = (t: string, kind: "low" | "ok") => Promise.resolve().then(() => this.o.notify(t, kind))
       .catch((e) => console.error(`[disk-guard] notify failed: ${(e as Error).message}`));
     if (gb < min) {
       const repeatMs = (this.o.repeatHours ?? 6) * 3600_000;
@@ -149,12 +150,13 @@ export class DiskGuard {
           `[disk-guard] ${drive} has ${gb.toFixed(1)} GB free (threshold ${min} GB). At zero, Claude spawns fail ` +
           `with ENOSPC and topics go silent. Usual suspects: the temp folder, old session logs in ~/.claude/projects, ` +
           `runner logs, npm/bun/pip caches.`,
+          "low",
         );
       }
     } else if (this.low && gb >= min + 1) {
       this.low = false;
       console.log(`[disk-guard] ${drive} recovered: ${gb.toFixed(2)} GB free`);
-      void send(`[disk-guard] ${drive} is back to normal: ${gb.toFixed(1)} GB free.`);
+      void send(`[disk-guard] ${drive} is back to normal: ${gb.toFixed(1)} GB free.`, "ok");
     }
   }
 }

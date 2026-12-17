@@ -1,6 +1,7 @@
 import { Bot, InlineKeyboard, type Context } from "grammy";
 import { run, type RunnerHandle } from "@grammyjs/runner";
 import { SpawnRetryScheduler, DiskGuard, RETRY_DELAYS_MIN, isInfraSpawnError } from "./spawn-retry";
+import { OpsAlert } from "./ops-alert";
 import { autoRetry } from "@grammyjs/auto-retry";
 import { existsSync, writeFileSync, readFileSync, mkdirSync, copyFileSync, readdirSync } from "fs";
 import { resolve, join, dirname } from "path";
@@ -416,19 +417,20 @@ export class Router {
 
   private spawnRetry!: SpawnRetryScheduler;
   private diskGuard?: DiskGuard;
+  private opsAlert!: OpsAlert;
 
   private retryDelays(): number[] {
     const d = this.settings.reliability?.retryDelaysMin;
     return Array.isArray(d) && d.length && d.every((x: unknown) => typeof x === "number" && Number.isFinite(x) && x > 0 && x <= 1440) ? d : RETRY_DELAYS_MIN;
   }
 
-  /** Alert for reliability events: the configured alert topic, else the log. */
-  private async sendReliabilityAlert(text: string): Promise<void> {
-    const key = this.settings.reliability?.alertTopicKey;
-    if (!key || !key.includes(":")) { console.warn(`[reliability] ${text}`); return; }
-    const [chatIdStr, threadIdStr] = key.split(":");
-    const threadId = threadIdStr === "general" ? undefined : Number(threadIdStr);
-    await this.bot.api.sendMessage(Number(chatIdStr), text, { message_thread_id: threadId } as any);
+  /**
+   * Alert for reliability events: straight to the Bot API (src/ops-alert.ts),
+   * so it works even when the bot instance or the runner is the broken part.
+   * Without reliability.alertTopicKey it goes to the log only.
+   */
+  private async sendReliabilityAlert(key: string, text: string): Promise<void> {
+    await this.opsAlert.send(key, text);
   }
   // Pending text context per topic (for "text then audio" workflow)
   // key = topicKey, value = { text, timestamp }
@@ -476,9 +478,10 @@ export class Router {
       rethrowInternalServerErrors: true,
     }));
     this.settings = settings;
+    this.opsAlert = new OpsAlert({ token: botToken, topicKey: settings.reliability?.alertTopicKey, apiRoot: TELEGRAM_API_ROOT });
     this.spawnRetry = new SpawnRetryScheduler({
       retry: (topicKey, text, attempt, model) => this.triggerTopicAuto({ topicKey, text, retryAttempt: attempt, modelOverride: model }),
-      notify: (text) => this.sendReliabilityAlert(text),
+      notify: (text, topicKey) => this.sendReliabilityAlert(`spawn-retry:${topicKey}`, text),
     }, this.retryDelays());
     this.topics = loadTopics();
     const sendToTopic = async (topicKey: string, text: string): Promise<void> => {
@@ -511,6 +514,7 @@ export class Router {
     this.accountManager = new AccountManager();
     if (settings.runner?.enabled) {
       const rc = new RunnerClient(settings, this.accountManager);
+      rc.onAlert = (key, text) => { void this.sendReliabilityAlert(key, text); };
       rc.setProviderResolver((topicKey) => {
         const provider = this.topicProvider(this.topics.topics[topicKey]);
         if (provider.executor === "claude") return undefined;
@@ -912,7 +916,7 @@ export class Router {
     if (dg?.enabled) {
       this.diskGuard = new DiskGuard({
         drive: dg.drive, minFreeGb: dg.minFreeGb, intervalMin: dg.intervalMin, repeatHours: dg.repeatHours,
-        notify: (text) => this.sendReliabilityAlert(text),
+        notify: (text, kind) => this.sendReliabilityAlert(`disk-guard-${kind}`, text),
       });
       this.diskGuard.start();
     }

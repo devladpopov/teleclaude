@@ -29,11 +29,12 @@ describe("isInfraSpawnError", () => {
 function makeScheduler(delays = [0.0005, 0.001]) {
   const retries: unknown[][] = [];
   const alerts: string[] = [];
+  const keys: string[] = [];
   const s = new SpawnRetryScheduler({
     retry: async (k, t, a, m) => { retries.push(m ? [k, t, a, m] : [k, t, a]); },
-    notify: async (t) => { alerts.push(t); },
+    notify: async (t, k) => { alerts.push(t); keys.push(k); },
   }, delays);
-  return { s, retries, alerts };
+  return { s, retries, alerts, keys };
 }
 
 describe("SpawnRetryScheduler", () => {
@@ -58,12 +59,13 @@ describe("SpawnRetryScheduler", () => {
   });
 
   test("after the last retry it alerts once and stops", async () => {
-    const { s, retries, alerts } = makeScheduler();
+    const { s, retries, alerts, keys } = makeScheduler();
     const msg = s.onFailure("-1:5", "Topic", "do x", "ECONNREFUSED", 2);
     expect(msg).toContain("3 attempts");
     await Bun.sleep(20);
     expect(alerts.length).toBe(1);
     expect(alerts[0]).toContain("Topic");
+    expect(keys).toEqual(["-1:5"]);
     expect(retries.length).toBe(0);
     expect(s.hasPending("-1:5")).toBe(false);
   });
@@ -93,7 +95,7 @@ describe("DiskGuard", () => {
     let i = 0;
     const g = new DiskGuard({
       drive: "X:", minFreeGb: 5, repeatHours: 6,
-      notify: async (t) => { alerts.push(t); },
+      notify: async (t, k) => { alerts.push(`${k}|${t}`); },
       freeGbFn: () => values[Math.min(i++, values.length - 1)],
     });
     return { g, alerts };
@@ -107,6 +109,8 @@ describe("DiskGuard", () => {
     expect(alerts[0]).toContain("X:");
     expect(alerts[0]).toContain("3.0");
     expect(alerts[1]).toContain("back to normal");
+    expect(alerts[0].startsWith("low|")).toBe(true);
+    expect(alerts[1].startsWith("ok|")).toBe(true);
   });
 
   test("unknown free space is ignored", async () => {
