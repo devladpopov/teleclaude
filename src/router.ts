@@ -1,5 +1,8 @@
 import { Bot, InlineKeyboard, type Context } from "grammy";
 import { run, type RunnerHandle } from "@grammyjs/runner";
+import { SpawnRetryScheduler, DiskGuard, RETRY_DELAYS_MIN, isInfraSpawnError } from "./spawn-retry";
+import { OpsAlert } from "./ops-alert";
+import { formatOutgoing, outgoingFormatOptions } from "./outgoing-format";
 import { autoRetry } from "@grammyjs/auto-retry";
 import { existsSync, writeFileSync, readFileSync, mkdirSync, copyFileSync, readdirSync } from "fs";
 import { resolve, join, dirname } from "path";
@@ -412,6 +415,24 @@ export class Router {
   private runnerHandle?: RunnerHandle;
   // Dynamic topic name cache: "chatId:threadId" → name
   private topicNameCache = new Map<string, string>();
+
+  private spawnRetry!: SpawnRetryScheduler;
+  private diskGuard?: DiskGuard;
+  private opsAlert!: OpsAlert;
+
+  private retryDelays(): number[] {
+    const d = this.settings.reliability?.retryDelaysMin;
+    return Array.isArray(d) && d.length && d.every((x: unknown) => typeof x === "number" && Number.isFinite(x) && x > 0 && x <= 1440) ? d : RETRY_DELAYS_MIN;
+  }
+
+  /**
+   * Alert for reliability events: straight to the Bot API (src/ops-alert.ts),
+   * so it works even when the bot instance or the runner is the broken part.
+   * Without reliability.alertTopicKey it goes to the log only.
+   */
+  private async sendReliabilityAlert(key: string, text: string): Promise<void> {
+    await this.opsAlert.send(key, text);
+  }
   // Pending text context per topic (for "text then audio" workflow)
   // key = topicKey, value = { text, timestamp }
   private pendingContext = new Map<string, { text: string; ts: number }>();
@@ -458,6 +479,11 @@ export class Router {
       rethrowInternalServerErrors: true,
     }));
     this.settings = settings;
+    this.opsAlert = new OpsAlert({ token: botToken, topicKey: settings.reliability?.alertTopicKey, apiRoot: TELEGRAM_API_ROOT });
+    this.spawnRetry = new SpawnRetryScheduler({
+      retry: (topicKey, text, attempt, model) => this.triggerTopicAuto({ topicKey, text, retryAttempt: attempt, modelOverride: model }),
+      notify: (text, topicKey) => this.sendReliabilityAlert(`spawn-retry:${topicKey}`, text),
+    }, this.retryDelays());
     this.topics = loadTopics();
     const sendToTopic = async (topicKey: string, text: string): Promise<void> => {
       const [chatIdStr, threadIdStr] = topicKey.split(":");
@@ -489,6 +515,7 @@ export class Router {
     this.accountManager = new AccountManager();
     if (settings.runner?.enabled) {
       const rc = new RunnerClient(settings, this.accountManager);
+      rc.onAlert = (key, text) => { void this.sendReliabilityAlert(key, text); };
       rc.setProviderResolver((topicKey) => {
         const provider = this.topicProvider(this.topics.topics[topicKey]);
         if (provider.executor === "claude") return undefined;
@@ -885,6 +912,16 @@ export class Router {
     // Start Director (тик каждые 15 мин, 0 токенов)
     this.director.start();
 
+    // Disk space guard (opt-in, settings.reliability.diskGuard.enabled)
+    const dg = this.settings.reliability?.diskGuard;
+    if (dg?.enabled) {
+      this.diskGuard = new DiskGuard({
+        drive: dg.drive, minFreeGb: dg.minFreeGb, intervalMin: dg.intervalMin, repeatHours: dg.repeatHours,
+        notify: (text, kind) => this.sendReliabilityAlert(`disk-guard-${kind}`, text),
+      });
+      this.diskGuard.start();
+    }
+
     // ─── /health endpoint on :7885 (Layer 3 of the safety pipeline) ─
     // The watchdog polls this BEFORE declaring a fresh start successful,
     // so it knows the router actually parsed topics.json and the Director
@@ -1105,7 +1142,7 @@ export class Router {
     // Bun-специфичные ECONNRESET на самом первом запросе он не
     // перехватывает (это ошибки на уровне fetch, а не HTTP-ответа).
     // Поэтому отдельно ретраим getMe с экспоненциальным backoff.
-    let me: Awaited<ReturnType<typeof this.bot.api.getMe>> | null = null;
+    let me: Awaited<ReturnType<Bot["api"]["getMe"]>> | null = null;
     for (let attempt = 1; attempt <= 6; attempt++) {
       try {
         me = await this.bot.api.getMe();
@@ -2899,6 +2936,13 @@ export class Router {
     if (this.plugins.hasHooks("outgoing:format")) {
       text = await this.plugins.runOutgoingFormat(this.buildTopicKey(String(chatId), threadId), text);
     }
+    // Deterministic clean-up (tables, quotes), off unless
+    // settings.outgoingFormat.enabled; a failure here never blocks delivery.
+    const fmt = outgoingFormatOptions(this.settings.outgoingFormat);
+    if (fmt) {
+      try { text = formatOutgoing(text, fmt); }
+      catch (err) { console.error("[Router] outgoing format failed, sending as is:", (err as Error).message); }
+    }
     const chunks = splitRespectingFences(text, MAX_LEN);
     let lastMsgId: number | undefined;
 
@@ -3063,6 +3107,8 @@ export class Router {
     topicKey: string;
     text: string;
     modelOverride?: string;
+    /** Retry number after an infrastructure spawn failure (SpawnRetryScheduler). */
+    retryAttempt?: number;
   }): Promise<{ ok: boolean; rateLimited: boolean; error?: string }> {
     const { topicKey, text, modelOverride } = opts;
 
@@ -3205,9 +3251,13 @@ export class Router {
 
     if (errorText) {
       // Surface the error in chat so the user sees what went wrong, then return.
-      const errMsg = rateLimited
-        ? `[Director auto] Аккаунт исчерпан. Топик отложен до сброса лимита.`
-        : `[Director auto] Ошибка спавна: ${errorText.slice(0, 300)}`;
+      // Infrastructure failures (disk, runner) are retried after 5 and 30 min,
+      // then one alert; see src/spawn-retry.ts.
+      let errMsg: string;
+      if (rateLimited) errMsg = `[Director auto] Аккаунт исчерпан. Топик отложен до сброса лимита.`;
+      else if (this.settings.reliability?.spawnRetry !== false && isInfraSpawnError(errorText)) {
+        errMsg = this.spawnRetry.onFailure(topicKey, mapping.name || topicKey, text, errorText, opts.retryAttempt ?? 0, modelOverride);
+      } else errMsg = `[Director auto] Ошибка спавна: ${errorText.slice(0, 300)}`;
       try {
         await this.bot.api.sendMessage(chatId, errMsg, { message_thread_id: threadId } as any);
       } catch {}
@@ -4819,7 +4869,7 @@ export class Router {
       this.plugins.startSchedules();
       const mcp = this.plugins.mcpServers();
       if (mcp.length) {
-        console.warn(`[Plugins] registerMcpServer is not applied in ${CORE_VERSION} (planned for 0.4.1): ${mcp.map((m) => `${m.plugin}/${m.name}`).join(", ")}`);
+        console.warn(`[Plugins] registerMcpServer is not applied in ${CORE_VERSION} (planned for a later release): ${mcp.map((m) => `${m.plugin}/${m.name}`).join(", ")}`);
       }
     } catch (err) {
       console.error(`[Plugins] loader crashed, continuing without plugins: ${(err as Error)?.stack ?? err}`);
@@ -5093,6 +5143,8 @@ export class Router {
     this.memoryManager.stop();
     this.reminderScheduler.stop();
     this.recurringScheduler.stop();
+    this.spawnRetry.cancelAll();
+    this.diskGuard?.stop();
     this.processManager.shutdown();
     if (this.runnerHandle) {
       this.runnerHandle.stop();

@@ -5,6 +5,16 @@ All notable changes to TeleClaude are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-18
+
+### Added
+
+- **Spawn retry.** When an automatic run fails because of the machine (disk full, runner down or busy), the topic gets a plain explanation and the run is retried after 5 and 30 minutes; after that one alert goes to `reliability.alertTopicKey` (or to the log). Model and session errors are not retried. Turn off with `reliability.spawnRetry: false`.
+- **Ops alerts** (`src/ops-alert.ts`): service alerts go straight to the Bot API, not through the runner or the bot instance, to `reliability.alertTopicKey`; one key at most once per 30 minutes, remembered across restarts in `config/ops-alert-state.json`. Spawn-retry, disk guard and a new runner check use it: 3 failed job submissions in a row (runner busy does not count) send one alert.
+- **Log setup** (`src/log-setup.ts`, loaded first): ISO time at the start of every log line, `[loop-lag]` when the event loop stalls for more than 2 seconds, and a `[mem]` line every 15 minutes. Turn off with `TELECLAUDE_LOG_SETUP=0`.
+- **Outgoing format** (opt-in, `outgoingFormat.enabled`): before an answer is sent, pipe tables (Telegram does not render them) become aligned code blocks, and guillemets and curly double quotes become straight quotes. Code blocks, inline code, URLs and file paths are never touched; each rule can be switched off. Runs after the plugin `outgoing:format` hook; taste rules such as emoji or dashes belong in a plugin on that hook.
+- **Disk guard** (opt-in, `reliability.diskGuard.enabled`): one alert when free space drops below `minFreeGb` (default 5 GB), repeated every 6 hours while low, and one message when it is back to normal.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added
@@ -191,6 +201,7 @@ Initial release.
 - Project factory that creates a project directory from `templates/` for new topics.
 - Bot commands: `/help`, `/status`, `/ttl`, `/name`, `/compact`, `/reset`, `/kill`, `/memory`.
 
+[0.4.1]: https://github.com/devladpopov/teleclaude/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/devladpopov/teleclaude/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/devladpopov/teleclaude/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/devladpopov/teleclaude/compare/v0.1.0...v0.2.0

@@ -1,3 +1,4 @@
+import "./log-setup"; // first: ISO time in logs, event loop lag and memory lines (TELECLAUDE_LOG_SETUP=0 to turn off)
 import { existsSync, readFileSync, writeFileSync, unlinkSync, openSync, closeSync } from "node:fs";
 import { resolve } from "node:path";
 import { loadSettings, getBotToken } from "./config";

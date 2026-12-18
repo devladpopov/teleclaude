@@ -72,6 +72,24 @@ export interface Settings {
     // HTTP timeout health-check (мс). По умолчанию 1500.
     healthTimeoutMs?: number;
   };
+  /**
+   * Reliability (v0.4.1). Infrastructure spawn failures of automatic runs
+   * (disk full, runner down or busy) are retried after retryDelaysMin, then
+   * one alert goes to alertTopicKey ("chatId:threadId") or to the log.
+   * diskGuard: one alert when free space drops below minFreeGb. Off by default.
+   */
+  /**
+   * Deterministic clean-up of outgoing messages (src/outgoing-format.ts):
+   * pipe tables to aligned code blocks, guillemets and curly quotes to straight
+   * quotes. Off by default; with enabled=true both rules are on unless set to false.
+   */
+  outgoingFormat?: { enabled?: boolean; tables?: boolean; quotes?: boolean };
+  reliability?: {
+    spawnRetry?: boolean;          // default true
+    retryDelaysMin?: number[];     // default [5, 30]
+    alertTopicKey?: string;
+    diskGuard?: { enabled?: boolean; drive?: string; minFreeGb?: number; intervalMin?: number; repeatHours?: number };
+  };
 }
 
 export interface TopicMapping {

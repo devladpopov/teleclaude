@@ -113,7 +113,7 @@ Plugins are plain TypeScript run by Bun; no build step is needed. A plugin may h
 | `sendToTopic(topicKey, text)` | Sends a message to a topic (long text is split, Markdown is converted as for Claude replies). |
 | `triggerTopic(topicKey, text, { model?, inbox? })` | Starts a spawn in a topic with `text` as the user message, like `/loop`. `inbox: true` only posts the text, without starting Claude. |
 | `registerCommand`, `registerHttpRoute`, `registerPromptFragment`, `schedule` | See [below](#commands-routes-prompt-fragments-schedules). |
-| `registerMcpServer(name, def)` | Recorded, not applied in 0.4.0 (planned for 0.4.1); a warning is logged at start. |
+| `registerMcpServer(name, def)` | Recorded, not applied yet (planned for a later release); a warning is logged at start. |
 | `on(event, handler)` | Subscribes to an [event](#events). |
 
 ## Events
