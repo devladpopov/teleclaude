@@ -4869,7 +4869,7 @@ export class Router {
       this.plugins.startSchedules();
       const mcp = this.plugins.mcpServers();
       if (mcp.length) {
-        console.warn(`[Plugins] registerMcpServer is not applied in ${CORE_VERSION} (planned for 0.4.1): ${mcp.map((m) => `${m.plugin}/${m.name}`).join(", ")}`);
+        console.warn(`[Plugins] registerMcpServer is not applied in ${CORE_VERSION} (planned for a later release): ${mcp.map((m) => `${m.plugin}/${m.name}`).join(", ")}`);
       }
     } catch (err) {
       console.error(`[Plugins] loader crashed, continuing without plugins: ${(err as Error)?.stack ?? err}`);
