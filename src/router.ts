@@ -2,6 +2,7 @@ import { Bot, InlineKeyboard, type Context } from "grammy";
 import { run, type RunnerHandle } from "@grammyjs/runner";
 import { SpawnRetryScheduler, DiskGuard, RETRY_DELAYS_MIN, isInfraSpawnError } from "./spawn-retry";
 import { OpsAlert } from "./ops-alert";
+import { formatOutgoing, outgoingFormatOptions } from "./outgoing-format";
 import { autoRetry } from "@grammyjs/auto-retry";
 import { existsSync, writeFileSync, readFileSync, mkdirSync, copyFileSync, readdirSync } from "fs";
 import { resolve, join, dirname } from "path";
@@ -2934,6 +2935,13 @@ export class Router {
     // Plugin API: outgoing:format may rewrite the text before splitting.
     if (this.plugins.hasHooks("outgoing:format")) {
       text = await this.plugins.runOutgoingFormat(this.buildTopicKey(String(chatId), threadId), text);
+    }
+    // Deterministic clean-up (tables, quotes), off unless
+    // settings.outgoingFormat.enabled; a failure here never blocks delivery.
+    const fmt = outgoingFormatOptions(this.settings.outgoingFormat);
+    if (fmt) {
+      try { text = formatOutgoing(text, fmt); }
+      catch (err) { console.error("[Router] outgoing format failed, sending as is:", (err as Error).message); }
     }
     const chunks = splitRespectingFences(text, MAX_LEN);
     let lastMsgId: number | undefined;
